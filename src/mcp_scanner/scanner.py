@@ -8,6 +8,7 @@ server deadline (50s analysis cutoff inside a 60s hard cap).
 from __future__ import annotations
 
 import math
+import re
 import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -101,6 +102,16 @@ _UNCONDITIONALLY_UNCOVERED_SKIP_REASONS: frozenset[str] = frozenset(
 )
 _PROFILE_UNCOVERED_SKIP_REASONS: frozenset[str] = frozenset(
     {"file_too_large", "minified_file", "binary_file"}
+)
+_TEST_OR_SPEC_PATH_RE = re.compile(
+    r"(?i)(?:^|/)(?:__tests__|tests?|spec|e2e)/|\.(?:spec|test)\.[cm]?[jt]sx?$"
+)
+_PATTERN_ONLY_TEST_DEMOTABLE_RULES: frozenset[str] = frozenset({
+    "mcp-js-child-process-exec",
+    "mcp-js-dynamic-code-exec",
+})
+_TEST_SINK_DEMOTION_LIMITATION = (
+    "Matched pattern-only sink inside a test/spec file with no observed MCP handler or install-hook reachability."
 )
 
 
@@ -239,6 +250,33 @@ def _attach_install_script_provenance(
                 existing_symbols.add(sym)
         if prepended:
             finding.trace = prepended + list(finding.trace)
+
+
+def _demote_unreferenced_test_sink_findings(findings: list[Finding]) -> None:
+    """Demote unreferenced pattern-only JS/TS sink matches inside test/spec files."""
+    for finding in findings:
+        if finding.detector != "semgrep_ce":
+            continue
+        if finding.rule_id not in _PATTERN_ONLY_TEST_DEMOTABLE_RULES:
+            continue
+        if finding.sink_span is None:
+            continue
+        norm_path = finding.sink_span.path.replace("\\", "/")
+        if not _TEST_OR_SPEC_PATH_RE.search(norm_path):
+            continue
+        if (
+            "package_json_analyzer" in finding.evidence_sources
+            or "mcp_config_analyzer" in finding.evidence_sources
+        ):
+            continue
+        if finding.component != "unknown":
+            continue
+        finding.severity = "low"
+        finding.evidence_strength = "heuristic_only"
+        finding.confidence = 0.45
+        finding.review_status = "not_required"
+        if _TEST_SINK_DEMOTION_LIMITATION not in finding.limitations:
+            finding.limitations.append(_TEST_SINK_DEMOTION_LIMITATION)
 
 
 def deduplicate_findings(
@@ -986,6 +1024,7 @@ def run_scan(
 
     # Attach file-level install-time hook/binding.gyp provenance to findings confirmed by AST/Semgrep detectors
     _attach_install_script_provenance(findings, pkg_result.install_script_provenance)
+    _demote_unreferenced_test_sink_findings(findings)
 
     partial_reasons: list[str] = []
     if p_budget_exceeded:

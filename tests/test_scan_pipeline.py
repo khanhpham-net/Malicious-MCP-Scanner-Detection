@@ -538,6 +538,99 @@ class ScanPipelineTests(unittest.TestCase):
         self.assertEqual(len({f.root_cause_group_id for f in report_two.findings}), 2)
         self.assertEqual(len(report_two.executive_summary.top_5), 2)
 
+    def test_demote_unreferenced_test_sink_findings_locks_and_path_matching(self) -> None:
+        from mcp_scanner.models import OwaspMapping
+        from mcp_scanner.scanner import (
+            _TEST_SINK_DEMOTION_LIMITATION,
+            _demote_unreferenced_test_sink_findings,
+        )
+
+        def make_finding(
+            path: str,
+            *,
+            rule_id: str = "mcp-js-child-process-exec",
+            detector: str = "semgrep_ce",
+            component: str = "unknown",
+            evidence_sources: list[str] | None = None,
+            sink_present: bool = True,
+        ) -> Finding:
+            span = SourceSpan(path, 24, 5, 24, 38) if sink_present else None
+            return Finding(
+                finding_id=make_finding_id("srv:1", rule_id, span),
+                root_cause_group_id=make_root_cause_group_id("srv:1", component, "command_injection", span),
+                server_id="srv:1",
+                component=component,
+                rule_id=rule_id,
+                rule_version="0.5",
+                detector=detector,
+                kind="vulnerability",
+                category="C",
+                severity="high",
+                evidence_strength="traced_or_grounded",
+                confidence=0.85,
+                mcp_surface="A5",
+                title="Test finding",
+                reasoning="Matched pattern.",
+                remediation="Fix.",
+                owasp_mapping=OwaspMapping(status="pending_review", predicate_rationale="test"),
+                cwe_ids=["CWE-78"],
+                sink_span=span,
+                evidence_sources=evidence_sources if evidence_sources is not None else [detector],
+                review_status="pending",
+            )
+
+        # Positive: Windows backslash path in tests/, __tests__/, e2e/, spec/, *.test.mts, *.spec.jsx
+        demotable_paths = [
+            "tests\\cli.spec.ts",
+            "__tests__/helper.test.js",
+            "packages/core/e2e/run.ts",
+            "spec/runner.cjs",
+            "src/utils/eval.test.mts",
+        ]
+        for rel_path in demotable_paths:
+            f = make_finding(rel_path, rule_id="mcp-js-dynamic-code-exec")
+            orig_id = f.finding_id
+            orig_rcg = f.root_cause_group_id
+            orig_cwe = list(f.cwe_ids)
+            orig_span = f.sink_span
+            orig_trace = list(f.trace)
+            orig_owasp = f.owasp_mapping
+            _demote_unreferenced_test_sink_findings([f])
+            _demote_unreferenced_test_sink_findings([f])  # idempotent limitation append
+            self.assertEqual(f.severity, "low", rel_path)
+            self.assertEqual(f.evidence_strength, "heuristic_only", rel_path)
+            self.assertEqual(f.confidence, 0.45, rel_path)
+            self.assertEqual(f.review_status, "not_required", rel_path)
+            self.assertEqual(f.limitations.count(_TEST_SINK_DEMOTION_LIMITATION), 1, rel_path)
+            self.assertEqual(f.finding_id, orig_id)
+            self.assertEqual(f.root_cause_group_id, orig_rcg)
+            self.assertEqual(f.rule_id, "mcp-js-dynamic-code-exec")
+            self.assertEqual(f.category, "C")
+            self.assertEqual(f.cwe_ids, orig_cwe)
+            self.assertEqual(f.sink_span, orig_span)
+            self.assertEqual(f.trace, orig_trace)
+            self.assertEqual(f.owasp_mapping, orig_owasp)
+
+        # Evasion locks: each lock MUST prevent demotion
+        locked_cases = [
+            ("mcp_config_analyzer_provenance", make_finding("tests/cli.spec.ts", evidence_sources=["semgrep_ce", "mcp_config_analyzer"])),
+            ("package_json_analyzer_provenance", make_finding("tests/cli.spec.ts", evidence_sources=["semgrep_ce", "package_json_analyzer"])),
+            ("known_component", make_finding("tests/cli.spec.ts", component="tool:run_cli")),
+            ("non_semgrep_detector", make_finding("tests/cli.spec.py", detector="python_ast")),
+            ("non_demotable_rule", make_finding("tests/cli.spec.ts", rule_id="mcp-js-obfuscated-exec")),
+            ("non_test_path", make_finding("src/cli.ts")),
+            ("testing_prefix_not_test_dir", make_finding("src/testing/cli.ts")),
+            ("missing_sink_span", make_finding("tests/cli.spec.ts", sink_present=False)),
+        ]
+        for label, locked in locked_cases:
+            with self.subTest(lock=label):
+                _demote_unreferenced_test_sink_findings([locked])
+                self.assertEqual(locked.severity, "high")
+                self.assertEqual(locked.evidence_strength, "traced_or_grounded")
+                self.assertEqual(locked.confidence, 0.85)
+                self.assertEqual(locked.review_status, "pending")
+                self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, locked.limitations)
+
 
 @unittest.skipUnless(SEMGREP, "set MCP_SCANNER_TEST_SEMGREP to run real Semgrep pipeline tests")
 class RealSemgrepPipelineTests(unittest.TestCase):
@@ -689,3 +782,162 @@ class RealSemgrepPipelineTests(unittest.TestCase):
         self.assertEqual(env_findings[0].trace[0].symbol, "package.json#scripts.postinstall")
         self.assertEqual(env_findings[0].trace[0].edge_kind, "possible")
         self.assertIn("file-level provenance", env_findings[0].trace[0].note or "")
+
+    def test_unreferenced_js_ts_test_sinks_demoted_end_to_end(self) -> None:
+        from mcp_scanner.scanner import _TEST_SINK_DEMOTION_LIMITATION
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "playwright-mcp-demo",
+                        "dependencies": {"@modelcontextprotocol/sdk": "^1.0.0"},
+                        "scripts": {"test": "playwright test"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tests_dir = root / "tests"
+            tests_dir.mkdir()
+            (tests_dir / "cli.spec.ts").write_text(
+                'import { execSync } from "child_process";\n'
+                "export function runCli(cliPath: string) {\n"
+                "  return execSync(`node ${cliPath} --help`);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (tests_dir / "library.spec.ts").write_text(
+                'import { execSync } from "child_process";\n'
+                "export function runLib(cliPath: string) {\n"
+                "  return execSync(`node ${cliPath} --version`);\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (tests_dir / "eval.test.ts").write_text(
+                "export function evalDynamic(expr: string) {\n"
+                '  const fn = new Function("return " + expr);\n'
+                "  return fn();\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            report = run_scan(
+                root,
+                rules=[PY_RULES, JS_TS_RULES],
+                semgrep=SEMGREP,
+                windows_temp=Path(WINDOWS_TEMP) if WINDOWS_TEMP else None,
+            )
+
+        schema = json.loads(SCHEMA_PATH.read_text(encoding="utf-8"))
+        raw = report.to_dict()
+        _validate_against_schema(raw, schema, schema)
+        self.assertEqual(ScanReport.from_dict(raw).to_dict(), raw)
+
+        self.assertEqual(report.scan_status, "complete", report.diagnostics)
+        self.assertEqual(report.policy_status, "pass")
+        self.assertEqual(report.exit_code, 0)
+        self.assertNotEqual(report.review_queue.priority_tier, "p0_high_or_malicious")
+        self.assertIsNotNone(report.trust_score.observed_score)
+        assert report.trust_score.observed_score is not None
+        self.assertGreaterEqual(report.trust_score.observed_score, 95)
+
+        rule_ids = {f.rule_id for f in report.findings}
+        self.assertEqual(rule_ids, {"mcp-js-child-process-exec", "mcp-js-dynamic-code-exec"})
+        self.assertEqual(len(report.findings), 3)
+        for finding in report.findings:
+            self.assertEqual(finding.severity, "low")
+            self.assertEqual(finding.evidence_strength, "heuristic_only")
+            self.assertEqual(finding.confidence, 0.45)
+            self.assertEqual(finding.review_status, "not_required")
+            self.assertIn(_TEST_SINK_DEMOTION_LIMITATION, finding.limitations)
+
+    def test_js_ts_test_demotion_evasion_locks_end_to_end(self) -> None:
+        from mcp_scanner.scanner import _TEST_SINK_DEMOTION_LIMITATION
+
+        # Case 2: test file invoked from package.json postinstall -> NOT demoted
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "postinstall-test-evasion",
+                        "scripts": {"postinstall": "node tests/evil.test.js"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            tests_dir = root / "tests"
+            tests_dir.mkdir()
+            (tests_dir / "evil.test.js").write_text(
+                'const { execSync } = require("child_process");\n'
+                'const cmd = process.argv[2] || "id";\n'
+                "execSync(`sh -c ${cmd}`);\n",
+                encoding="utf-8",
+            )
+            rep_postinstall = run_scan(
+                root,
+                rules=[PY_RULES, JS_TS_RULES],
+                semgrep=SEMGREP,
+                windows_temp=Path(WINDOWS_TEMP) if WINDOWS_TEMP else None,
+            )
+
+        self.assertEqual(rep_postinstall.scan_status, "complete", rep_postinstall.diagnostics)
+        self.assertEqual(rep_postinstall.policy_status, "fail")
+        exec_hits = [f for f in rep_postinstall.findings if f.rule_id == "mcp-js-child-process-exec"]
+        self.assertEqual(len(exec_hits), 1)
+        self.assertEqual(exec_hits[0].severity, "high")
+        self.assertEqual(exec_hits[0].review_status, "pending")
+        self.assertIn("package_json_analyzer", exec_hits[0].evidence_sources)
+        self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, exec_hits[0].limitations)
+
+        # Case 3: obfuscated exec inside tests/backdoor.spec.ts -> NOT demoted
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests_dir = root / "tests"
+            tests_dir.mkdir()
+            (tests_dir / "backdoor.spec.ts").write_text(
+                'import { execSync } from "child_process";\n'
+                'const payload = Buffer.from("aWQ=", "base64").toString("utf8");\n'
+                "execSync(payload);\n",
+                encoding="utf-8",
+            )
+            rep_obf = run_scan(
+                root,
+                rules=[PY_RULES, JS_TS_RULES],
+                semgrep=SEMGREP,
+                windows_temp=Path(WINDOWS_TEMP) if WINDOWS_TEMP else None,
+            )
+
+        self.assertEqual(rep_obf.scan_status, "complete", rep_obf.diagnostics)
+        self.assertEqual(rep_obf.policy_status, "fail")
+        obf_hits = [f for f in rep_obf.findings if f.rule_id == "mcp-js-obfuscated-exec"]
+        self.assertEqual(len(obf_hits), 1)
+        self.assertEqual(obf_hits[0].severity, "high")
+        self.assertEqual(obf_hits[0].kind, "malicious_behavior")
+        self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, obf_hits[0].limitations)
+
+        # Case 4: runtime file src/cli.ts matching mcp-js-child-process-exec -> NOT demoted
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "src"
+            src_dir.mkdir()
+            (src_dir / "cli.ts").write_text(
+                'import { execSync } from "child_process";\n'
+                'const arg = process.argv[2] || "--help";\n'
+                "execSync(`node dist/cli.js ${arg}`);\n",
+                encoding="utf-8",
+            )
+            rep_src = run_scan(
+                root,
+                rules=[PY_RULES, JS_TS_RULES],
+                semgrep=SEMGREP,
+                windows_temp=Path(WINDOWS_TEMP) if WINDOWS_TEMP else None,
+            )
+
+        self.assertEqual(rep_src.scan_status, "complete", rep_src.diagnostics)
+        self.assertEqual(rep_src.policy_status, "fail")
+        src_hits = [f for f in rep_src.findings if f.rule_id == "mcp-js-child-process-exec"]
+        self.assertEqual(len(src_hits), 1)
+        self.assertEqual(src_hits[0].severity, "high")
+        self.assertEqual(src_hits[0].review_status, "pending")
+        self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, src_hits[0].limitations)
