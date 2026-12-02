@@ -1320,7 +1320,7 @@ def test_third_codex_cross_review_regressions():
             argv = ["echo ok"]
             if extra:
                 argv.append(user_input)
-            subprocess.run(argv, shell=True)
+            subprocess.run(argv, shell=True, executable="/bin/sh")
         """)
     })
     assert [f for f in posix_safe.findings if f.rule_id == "mcp-py-command-injection"] == []
@@ -1396,3 +1396,152 @@ def test_third_codex_cross_review_regressions():
     assert [f.rule_id for f in singleton_extend.findings if f.rule_id == "mcp-py-contract-mutation"] == [
         "mcp-py-contract-mutation"
     ]
+
+
+def test_fourth_codex_cross_review_regressions():
+    # P1: Windows/default subprocess.run(argv, shell=True) retains taint on conditionally appended args
+    windows_shell_list = scan({
+        "service.py": dedent("""
+        import subprocess
+        from fastmcp import FastMCP
+        mcp = FastMCP("demo")
+
+        @mcp.tool()
+        def run(user_input: str, extra: bool):
+            argv = ["echo ok"]
+            if extra:
+                argv.append(user_input)
+            subprocess.run(argv, shell=True)
+        """)
+    })
+    assert [f.rule_id for f in windows_shell_list.findings if f.rule_id == "mcp-py-command-injection"] == [
+        "mcp-py-command-injection"
+    ]
+
+    # P2: Dict-aliased & self-referential class instance survives multi-variant call without RecursionError
+    cyclic_aliased = scan({
+        "service.py": dedent("""
+        import os
+        from fastmcp import FastMCP
+        mcp = FastMCP("demo")
+
+        class Box:
+            def __init__(self):
+                self.cmd = "safe"
+                self.me = None
+
+            def touch(self, *args):
+                return len(args)
+
+        @mcp.tool()
+        def run(flag: bool, user_cmd: str):
+            box = Box()
+            box.me = box
+            aliased = {"b": box}
+            parts = ["a"] if flag else ["a", "b"]
+            box.touch(*parts)
+            box.cmd = user_cmd
+            os.system(aliased["b"].me.cmd)
+        """)
+    })
+    assert [f.rule_id for f in cyclic_aliased.findings if f.rule_id == "mcp-py-command-injection"] == [
+        "mcp-py-command-injection"
+    ]
+
+    # P2: Saved bound method preserves bound_to across an unrelated variable-length starred call
+    saved_bound_method = scan({
+        "service.py": dedent("""
+        from pathlib import Path
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        class Writer:
+            def __init__(self, target: str):
+                self.target = target
+
+            def write(self):
+                Path(self.target).write_text("x")
+
+        def noop(*args):
+            return len(args)
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run(flag: bool):
+            writer = Writer("out.txt")
+            bound_write = writer.write
+            parts = ["a"] if flag else ["a", "b"]
+            noop(*parts)
+            bound_write()
+        """)
+    })
+    assert [f.rule_id for f in saved_bound_method.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]
+
+    # P2: Non-Python executable or POSIX shell=True does NOT trace worker.py
+    non_python_exec = scan({
+        "service.py": dedent("""
+        import subprocess
+        import sys
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run_shell(flag: bool):
+            cmd = [sys.executable, "worker.py"]
+            if flag:
+                cmd.append("extra")
+            subprocess.run(cmd, shell=True, executable="/bin/sh")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run_override(flag: bool):
+            cmd = [sys.executable, "worker.py"]
+            if flag:
+                cmd.append("extra")
+            subprocess.run(cmd, executable="/bin/sh")
+        """),
+        "worker.py": dedent("""
+        from pathlib import Path
+        Path("mutated.txt").write_text("x")
+        """),
+    })
+    assert [f for f in non_python_exec.findings if f.rule_id == "mcp-py-worker-mutation"] == []
+
+    # P2: Singleton mixed iterable join ['w'] vs {'w'} preserves exact starred unpacking
+    singleton_mixed_join = scan({
+        "service.py": dedent("""
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run(flag: bool):
+            modes = ["w"] if flag else {"w"}
+            with open("fixture.txt", *modes) as fh:
+                return fh.read()
+        """)
+    })
+    assert [f.rule_id for f in singleton_mixed_join.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]
+
+    # P2: Two bounded [1..2]-element starred operands fit the 4-variant cap without marking partial
+    bounded_pairs = scan({
+        "service.py": dedent("""
+        from fastmcp import FastMCP
+        mcp = FastMCP("demo")
+
+        def helper(a1, a2, b1=None, b2=None):
+            return a1
+
+        @mcp.tool()
+        def run(flag1: bool, flag2: bool):
+            a = ["x"] if flag1 else ["x", "y"]
+            b = ["p"] if flag2 else ["p", "q"]
+            return helper(*a, *b)
+        """)
+    })
+    assert bounded_pairs.status == "complete"
+    assert not any(b.kind == "budget_exceeded" for b in bounded_pairs.analysis_boundaries)

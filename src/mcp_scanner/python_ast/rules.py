@@ -162,11 +162,14 @@ def process(frame, node, name, args, kw):
     command = kw.get("args", kw.get("program", kw.get("cmd", args[0] if args else Value())))
     shell = name in SHELL or kw.get("shell", Value()).constant is True
     executable = kw.get("executable", Value())
+    posix_shell = executable.constant in {"/bin/sh", "/bin/bash", "/bin/dash"}
     first = command.items[0] if command.items else (command.prefix_items[0] if command.prefix_items else command)
     has_seq_first = bool(command.items) or (command.ref in ORDERED_SEQUENCE_REFS and bool(command.prefix_items))
-    controlling = combine(command if shell and not has_seq_first else first, executable)
-    posix_shell = executable.constant in {"/bin/sh", "/bin/bash", "/bin/dash"}
-    shell_argv = plain_shell_argv(command, posix_shell=posix_shell) if shell and not has_seq_first else ()
+    shell_first_only = bool(command.items) or (
+        posix_shell and command.ref in ORDERED_SEQUENCE_REFS and bool(command.prefix_items)
+    )
+    controlling = combine(command if shell and not shell_first_only else first, executable)
+    shell_argv = plain_shell_argv(command, posix_shell=posix_shell) if shell and not shell_first_only else ()
     # A shell-quoted value still controls executable selection when it is the whole command.
     steps = (controlling.marks.get("input") or controlling.marks.get("quoted")
              or controlling.marks.get("shell_safe_arg"))
@@ -182,8 +185,25 @@ def process(frame, node, name, args, kw):
         if not command.unknown_length
         else (command.prefix_items if command.ref in ORDERED_SEQUENCE_REFS else ())
     )
-    worker_args = args if name.endswith("subprocess_exec") else worker_prefix or shell_argv
-    fixed_argv = [item.constant for item in worker_args]
+    default_executable = "executable" not in kw or any(
+        option.arg == "executable" and isinstance(option.value, ast.Constant) and option.value.value is None
+        for option in node.keywords
+    )
+    if shell:
+        if posix_shell:
+            effective_worker_args = plain_shell_argv(first, posix_shell=True) if has_seq_first else shell_argv
+        elif default_executable:
+            effective_worker_args = worker_prefix or shell_argv
+        else:
+            effective_worker_args = shell_argv
+    else:
+        raw_worker_args = args if name.endswith("subprocess_exec") else worker_prefix
+        effective_worker_args = (
+            (executable, *raw_worker_args[1:])
+            if (not default_executable and raw_worker_args)
+            else raw_worker_args
+        )
+    fixed_argv = [item.constant for item in effective_worker_args]
     if command.unknown_length and not name.endswith("subprocess_exec"):
         fixed_argv = []
     if not all(isinstance(item, str) for item in fixed_argv):
@@ -193,10 +213,6 @@ def process(frame, node, name, args, kw):
         command_text = first.constant
     effect = None
     branch_step = ()
-    default_executable = "executable" not in kw or any(
-        option.arg == "executable" and isinstance(option.value, ast.Constant) and option.value.value is None
-        for option in node.keywords
-    )
     shell_options = first.string_options if has_seq_first else command.string_options
     if default_executable or isinstance(executable.constant, str):
         effect = fixed_process_effect(command_text, fixed_argv, shell=shell, executable=executable.constant)
@@ -213,7 +229,7 @@ def process(frame, node, name, args, kw):
         behavior = "shell_sensitive_transfer" if effect == SENSITIVE_TRANSFER else "risky_fixed_execution"
         frame.emit(node, behavior, branch_step, symbol=name, detail=effect)
     elif frame.reg:
-        partial_argv = [item.constant if isinstance(item.constant, str) else None for item in worker_args]
+        partial_argv = [item.constant if isinstance(item.constant, str) else None for item in effective_worker_args]
         mut_effect = destructive_or_mutating_process_effect(partial_argv)
         if mut_effect:
             if frame.reg.kind == "resource":
@@ -231,9 +247,9 @@ def process(frame, node, name, args, kw):
         frame.worker(
             node,
             name,
-            worker_args,
-            unknown_tail=(not name.endswith("subprocess_exec") and command.unknown_length),
-            tail_marks=command.suffix_marks if not name.endswith("subprocess_exec") else None,
+            effective_worker_args,
+            unknown_tail=(not shell and not name.endswith("subprocess_exec") and command.unknown_length),
+            tail_marks=command.suffix_marks if (not shell and not name.endswith("subprocess_exec")) else None,
         )
     return Value()
 

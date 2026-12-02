@@ -11,6 +11,7 @@ from ..models import TraceStep
 
 _SHELL_WORD = re.compile(r"[A-Za-z0-9_.:\-]+")
 ORDERED_SEQUENCE_REFS = frozenset({"list", "tuple", "sequence"})
+_ITERABLE_REFS = ORDERED_SEQUENCE_REFS | {"set"}
 
 @dataclass
 class Value:
@@ -31,6 +32,8 @@ class Value:
     items: tuple[Value, ...] = ()
     prefix_items: tuple[Value, ...] = ()
     unknown_length: bool = False
+    min_length: int = 0
+    max_length: int | None = None
     fields: dict[str, Value] = field(default_factory=dict)
 
     def mark(self, name: str, step: TraceStep) -> Value:
@@ -102,48 +105,140 @@ def _tail_marks(value: Value, common: int) -> dict[str, tuple[TraceStep, ...]]:
     return combine(*parts).marks
 
 
-def joined(left: Value, right: Value) -> Value:
-    if left is right:
+def _distinct_constants(items: tuple[Value, ...]) -> bool:
+    if not all(item.constant is not None for item in items):
+        return False
+    try:
+        return len({(type(item.constant), item.constant) for item in items}) == len(items)
+    except TypeError:
+        return False
+
+
+def length_bounds(value: Value) -> tuple[int, int | None]:
+    if not value.unknown_length:
+        if value.ref in ORDERED_SEQUENCE_REFS:
+            return len(value.items), len(value.items)
+        if value.ref == "set":
+            if len(value.items) <= 1 or _distinct_constants(value.items):
+                return len(value.items), len(value.items)
+            return 1, len(value.items)
+        return 0, None
+    return max(value.min_length, len(value.prefix_items)), value.max_length
+
+
+def joined(
+    left: Value,
+    right: Value,
+    _seen: dict[tuple[int, int], Value] | None = None,
+    _reuse: dict[tuple[int, int], Value] | None = None,
+) -> Value:
+    pair = (id(left), id(right))
+    if left is right and (not _reuse or pair not in _reuse):
         return left
-    result = combine(left, right)
-    result.temporary_path = left.temporary_path and right.temporary_path
-    result.self_created = left.self_created and right.self_created
-    result.unresolved_callable = left.unresolved_callable or right.unresolved_callable
-    result.shell_word = (
-        (left.shell_word or left.is_shell_word()) and (right.shell_word or right.is_shell_word())
-    )
-    if left.text_type() == right.text_type():
-        result.text_kind = left.text_type()
+    if _seen is None:
+        _seen = {}
+    if pair in _seen:
+        return _seen[pair]
+    target = _reuse.get(pair) if _reuse else None
+    result = target if target is not None else combine(left, right)
+    _seen[pair] = result
+
+    marks = combine(left, right).marks if target is not None else result.marks
+    temporary_path = left.temporary_path and right.temporary_path
+    self_created = left.self_created and right.self_created
+    unresolved_callable = left.unresolved_callable or right.unresolved_callable
+    shell_word = (left.shell_word or left.is_shell_word()) and (right.shell_word or right.is_shell_word())
+    text_kind = left.text_type() if left.text_type() == right.text_type() else ""
+    ref = ""
     if left.ref == right.ref:
-        result.ref = left.ref
+        ref = left.ref
     elif left.ref in ORDERED_SEQUENCE_REFS and right.ref in ORDERED_SEQUENCE_REFS:
-        result.ref = "sequence"
-    if left.constant == right.constant:
-        result.constant = left.constant
-    if result.constant is None:
+        ref = "sequence"
+    constant = left.constant if left.constant == right.constant else None
+    string_options: tuple[str, ...] = ()
+    if constant is None:
         options_left = (left.constant,) if isinstance(left.constant, str) else left.string_options
         options_right = (right.constant,) if isinstance(right.constant, str) else right.string_options
         if options_left and options_right:
             alternatives = tuple(dict.fromkeys((*options_left, *options_right)))
             if len(alternatives) <= 8 and all(len(option) <= 4096 for option in alternatives):
-                result.string_options = alternatives
-    if result.ref in ORDERED_SEQUENCE_REFS or result.ref == "set":
-        if not left.unknown_length and not right.unknown_length and len(left.items) == len(right.items):
-            result.items = tuple(joined(a, b) for a, b in zip(left.items, right.items))
+                string_options = alternatives
+
+    bound_to = (
+        joined(left.bound_to, right.bound_to, _seen, _reuse)
+        if left.bound_to is not None and right.bound_to is not None
+        else None
+    )
+    super_after = left.super_after if left.super_after == right.super_after else ""
+    choices = (
+        tuple(joined(a, b, _seen, _reuse) for a, b in zip(left.choices, right.choices))
+        if left.choices and right.choices and len(left.choices) == len(right.choices)
+        else ()
+    )
+
+    items: tuple[Value, ...] = ()
+    prefix_items: tuple[Value, ...] = ()
+    suffix_marks: dict[str, tuple[TraceStep, ...]] = {}
+    unknown_length = False
+    min_length = 0
+    max_length: int | None = None
+    if left.ref in _ITERABLE_REFS and right.ref in _ITERABLE_REFS:
+        same_exact = not left.unknown_length and not right.unknown_length and len(left.items) == len(right.items)
+        compatible_exact = (
+            left.ref == right.ref
+            or (left.ref in ORDERED_SEQUENCE_REFS and right.ref in ORDERED_SEQUENCE_REFS)
+            or len(left.items) <= 1
+        )
+        if same_exact and compatible_exact:
+            if not ref:
+                ref = "sequence"
+            items = tuple(joined(a, b, _seen, _reuse) for a, b in zip(left.items, right.items))
         else:
-            result.unknown_length = True
+            unknown_length = True
+            lmin, lmax = length_bounds(left)
+            rmin, rmax = length_bounds(right)
+            min_length = min(lmin, rmin)
+            max_length = max(lmax, rmax) if (lmax is not None and rmax is not None) else None
             common = 0
-            if result.ref in ORDERED_SEQUENCE_REFS:
+            if ref in ORDERED_SEQUENCE_REFS:
                 left_p = left.prefix_items if left.unknown_length else left.items
                 right_p = right.prefix_items if right.unknown_length else right.items
                 if left_p and right_p:
                     common = min(len(left_p), len(right_p))
-                    result.prefix_items = tuple(joined(a, b) for a, b in zip(left_p[:common], right_p[:common]))
-            result.suffix_marks = combine(
+                    prefix_items = tuple(joined(a, b, _seen, _reuse) for a, b in zip(left_p[:common], right_p[:common]))
+            suffix_marks = combine(
                 Value(marks=_tail_marks(left, common)),
                 Value(marks=_tail_marks(right, common)),
             ).marks
-    if left.fields or right.fields:
-        result.fields = {k: joined(left.fields.get(k, Value()), right.fields.get(k, Value()))
-                         for k in left.fields.keys() | right.fields.keys()}
+            min_length = max(min_length, len(prefix_items))
+
+    fields = (
+        {
+            k: joined(left.fields.get(k, Value()), right.fields.get(k, Value()), _seen, _reuse)
+            for k in left.fields.keys() | right.fields.keys()
+        }
+        if left.fields or right.fields
+        else {}
+    )
+
+    result.constant = constant
+    result.ref = ref
+    result.marks = marks
+    result.suffix_marks = suffix_marks
+    result.temporary_path = temporary_path
+    result.self_created = self_created
+    result.string_options = string_options
+    result.text_kind = text_kind
+    result.shell_word = shell_word
+    result.shell_parts = ()
+    result.unresolved_callable = unresolved_callable
+    result.bound_to = bound_to
+    result.super_after = super_after
+    result.choices = choices
+    result.items = items
+    result.prefix_items = prefix_items
+    result.unknown_length = unknown_length
+    result.min_length = min_length
+    result.max_length = max_length
+    result.fields = fields
     return result

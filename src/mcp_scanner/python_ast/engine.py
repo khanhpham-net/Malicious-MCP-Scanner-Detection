@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 from ..models import (AnalysisBoundary, Finding, RedactedEvidence, TraceStep,
                       make_finding_id, make_root_cause_group_id)
 from . import rules
-from .flow import ORDERED_SEQUENCE_REFS, Value, combine, joined, within_temporary_path
+from .flow import ORDERED_SEQUENCE_REFS, Value, combine, joined, length_bounds, within_temporary_path
 from .index import Module, Registration, dotted, literal, location
 from .patterns import match_pattern, pattern_constants
 from .shell_words import safe_word_regex, shell_fragments
@@ -351,6 +351,10 @@ class Frame:
         )
         first_exact = not first.unknown_length and (bool(first.items) or not first.marks)
         second_exact = ordered_second and not second.unknown_length and (bool(second.items) or not second.marks)
+        lmin, lmax = length_bounds(first)
+        rmin, rmax = length_bounds(second)
+        combined_min = lmin + rmin
+        combined_max = lmax + rmax if (lmax is not None and rmax is not None) else None
         if first_exact and second_exact:
             if len(first.items) + len(second.items) > 512:
                 self.engine.boundary("budget_exceeded", self.mod.path, "Sequence summary exceeds 512 elements.")
@@ -361,16 +365,21 @@ class Frame:
                     ref=first.ref,
                     prefix_items=all_items[:16],
                     unknown_length=True,
+                    min_length=max(combined_min, min(16, len(all_items))),
+                    max_length=combined_max,
                     suffix_marks=combine(*all_items[16:]).marks,
                 )
             return replace(combine(first, second), ref=first.ref, items=first.items + second.items)
         if not first_exact:
             first_tail = Value(marks=first.suffix_marks or (first.marks if not first.prefix_items else {}))
+            prefix = first.prefix_items if first.ref in ORDERED_SEQUENCE_REFS else ()
             return replace(
                 combine(first, second),
                 ref=first.ref,
-                prefix_items=first.prefix_items if first.ref in ORDERED_SEQUENCE_REFS else (),
+                prefix_items=prefix,
                 unknown_length=True,
+                min_length=max(combined_min, len(prefix)),
+                max_length=combined_max,
                 suffix_marks=combine(first_tail, second).marks,
             )
         second_prefix = second.prefix_items if ordered_second else ()
@@ -386,6 +395,8 @@ class Frame:
             ref=first.ref,
             prefix_items=prefix,
             unknown_length=True,
+            min_length=max(combined_min, len(prefix)),
+            max_length=combined_max,
             suffix_marks=combine(second_tail, *combined_prefix[512:]).marks,
         )
 
@@ -519,8 +530,9 @@ class Frame:
         initial.clear()
         initial.update(continuing[0])
         for branch in continuing[1:]:
+            seen: dict[tuple[int, int], Value] = {}
             for key in initial.keys() | branch.keys():
-                initial[key] = joined(initial.get(key, Value()), branch.get(key, Value()))
+                initial[key] = joined(initial.get(key, Value()), branch.get(key, Value()), seen)
         return True
 
     def match(self, node):
@@ -842,6 +854,26 @@ class Frame:
                 return self.invoke(node, *method, [*bound, *args], kw, possible=possible)
         return None
 
+    def _collect_mutable_values(self, roots) -> dict[int, Value]:
+        tracked: dict[int, Value] = {}
+        visited: set[int] = set()
+        stack = [root for root in roots if isinstance(root, Value)]
+        while stack:
+            val = stack.pop()
+            vid = id(val)
+            if vid in visited:
+                continue
+            visited.add(vid)
+            if val.ref in self.engine.index.classes or val.fields:
+                tracked[vid] = val
+            stack.extend(val.fields.values())
+            stack.extend(val.items)
+            stack.extend(val.prefix_items)
+            if val.bound_to is not None:
+                stack.append(val.bound_to)
+            stack.extend(val.choices)
+        return tracked
+
     def _expand_call_args(self, arg_nodes) -> list[list[Value]]:
         variants: list[list[Value]] = [[]]
         capped = False
@@ -863,14 +895,9 @@ class Frame:
                 el = value.items[0]
                 for item in value.items[1:]:
                     el = joined(el, item)
-                distinct_constants = all(item.constant is not None for item in value.items)
-                if distinct_constants:
-                    try:
-                        distinct_constants = len({(type(item.constant), item.constant) for item in value.items}) == len(value.items)
-                    except TypeError:
-                        distinct_constants = False
-                if distinct_constants:
-                    repeat = len(value.items)
+                vmin, vmax = length_bounds(value)
+                if vmax is not None and vmin == vmax:
+                    repeat = vmax
                     if repeat > 16:
                         capped = True
                         repeat = 16
@@ -879,7 +906,7 @@ class Frame:
                     continue
                 if len(value.items) > 3:
                     capped = True
-                counts = tuple(range(1, min(len(value.items), 3) + 1))
+                counts = tuple(range(vmin, min(len(value.items), 3) + 1))
                 expanded = [
                     [*variant, *([el] * count)]
                     for variant in variants
@@ -896,10 +923,22 @@ class Frame:
                 tail = Value(marks=value.suffix_marks)
             else:
                 tail = combine(value)
+            vmin, vmax = length_bounds(value)
+            p = len(prefix)
+            lo = max(0, vmin - p)
+            if vmax is not None:
+                hi = max(lo, vmax - p)
+                if hi - lo > 2:
+                    capped = True
+                    extra_counts = (lo, lo + 1, hi)
+                else:
+                    extra_counts = tuple(range(lo, hi + 1))
+            else:
+                extra_counts = (lo, lo + 1, lo + 2)
             expanded = [
                 [*variant, *prefix, *([tail] * count)]
                 for variant in variants
-                for count in (0, 1, 2)
+                for count in extra_counts
             ]
             if len(expanded) > 4:
                 capped = True
@@ -1024,12 +1063,18 @@ class Frame:
             if len(arg_variants) == 1:
                 return self._invoke_call(node, name, recv, callee, arg_variants[0], kw)
             initial = self.env
-            orig_instances = {k: v for k, v in initial.items() if v.ref in self.engine.index.classes}
             orig_self = self.method_self
-            preserved_keys = set(orig_instances)
+            tracked = self._collect_mutable_values([
+                *initial.values(),
+                recv,
+                callee,
+                *kw.values(),
+                *(val for args_list in arg_variants for val in args_list),
+                *([orig_self] if orig_self is not None else []),
+            ])
             returns: list[Value] = []
             paths: list[dict[str, Value]] = []
-            self_variants: list[Value] = []
+            memos: list[dict[int, object]] = []
             for call_args in arg_variants:
                 memo: dict[int, object] = {}
                 self.env = deepcopy(initial, memo)
@@ -1039,7 +1084,6 @@ class Frame:
                 variant_kw = deepcopy(kw, memo)
                 if orig_self is not None:
                     self.method_self = deepcopy(orig_self, memo)
-                expected_copies = {k: memo.get(id(orig_instances[k])) for k in preserved_keys}
                 try:
                     returns.append(
                         self._invoke_call(node, name, variant_recv, variant_callee, variant_args, variant_kw, possible=True)
@@ -1047,29 +1091,53 @@ class Frame:
                 except DeferredCall:
                     self.deferred = True
                     continue
-                preserved_keys = {k for k in preserved_keys if self.env.get(k) is expected_copies.get(k)}
                 paths.append(self.env)
-                if orig_self is not None and self.method_self is not None:
-                    self_variants.append(self.method_self)
+                memos.append(memo)
             self.method_self = orig_self
-            self.merge_paths(initial, paths)
-            if orig_self is not None and self_variants:
-                merged_self = self_variants[0]
-                for alt_self in self_variants[1:]:
-                    merged_self = joined(merged_self, alt_self)
-                orig_self.fields.clear()
-                orig_self.fields.update(merged_self.fields)
-            for k in preserved_keys:
-                if k in initial and initial[k].ref == orig_instances[k].ref:
-                    orig_instances[k].fields.clear()
-                    orig_instances[k].fields.update(initial[k].fields)
-                    initial[k] = orig_instances[k]
-            if not returns:
+            if not paths:
+                self.env = initial
                 raise DeferredCall
-            result = returns[0]
-            for alternative in returns[1:]:
-                result = joined(result, alternative)
-            return result
+            merged_env = dict(paths[0])
+            merged_ret = returns[0]
+            cur_map = {oid: memos[0][oid] for oid in tracked if oid in memos[0]}
+            if len(paths) == 1:
+                seen: dict[tuple[int, int], Value] = {}
+                reuse = {(id(cur_map[oid]), id(cur_map[oid])): orig for oid, orig in tracked.items() if oid in cur_map}
+                next_env = {k: joined(val, val, seen, reuse) for k, val in merged_env.items()}
+                merged_ret = joined(merged_ret, merged_ret, seen, reuse)
+                for val in cur_map.values():
+                    joined(val, val, seen, reuse)
+                initial.clear()
+                initial.update(next_env)
+                self.env = initial
+                return merged_ret
+            for idx in range(1, len(paths)):
+                is_last = idx == len(paths) - 1
+                seen = {}
+                reuse = (
+                    {
+                        (id(cur_map[oid]), id(memos[idx][oid])): tracked[oid]
+                        for oid in cur_map
+                        if oid in memos[idx]
+                    }
+                    if is_last
+                    else None
+                )
+                next_env = {
+                    k: joined(merged_env.get(k, Value()), paths[idx].get(k, Value()), seen, reuse)
+                    for k in merged_env.keys() | paths[idx].keys()
+                }
+                merged_ret = joined(merged_ret, returns[idx], seen, reuse)
+                cur_map = {
+                    oid: joined(cur_map[oid], memos[idx][oid], seen, reuse)
+                    for oid in cur_map
+                    if oid in memos[idx]
+                }
+                merged_env = next_env
+            initial.clear()
+            initial.update(merged_env)
+            self.env = initial
+            return merged_ret
         if isinstance(node, (ast.List, ast.Set, ast.Tuple)):
             ref = type(node).__name__.lower()
             ordered = ref in {"list", "tuple"}
@@ -1080,8 +1148,13 @@ class Frame:
             exact = True
             prefix_open = ordered
             overflow = False
+            min_len = 0
+            max_len: int | None = 0
             for elt_node, elt in zip(node.elts, elts):
                 if isinstance(elt_node, ast.Starred):
+                    emin, emax = length_bounds(elt)
+                    min_len += emin
+                    max_len = (max_len + emax) if (max_len is not None and emax is not None) else None
                     can_expand = not elt.unknown_length and (
                         (elt.ref in ORDERED_SEQUENCE_REFS and (bool(elt.items) or not elt.marks))
                         or (elt.ref == "set" and (not ordered or len(elt.items) <= 1) and not elt.marks)
@@ -1122,6 +1195,9 @@ class Frame:
                         else:
                             tail_sources.append(elt)
                 else:
+                    min_len += 1
+                    if max_len is not None:
+                        max_len += 1
                     if exact and len(items) + 1 > 512:
                         overflow = True
                         exact = False
@@ -1137,19 +1213,27 @@ class Frame:
             if overflow:
                 self.engine.boundary("budget_exceeded", self.mod.path, "Sequence summary exceeds 512 elements.")
                 self.engine.result.status = "partial"
+                out_prefix = tuple(prefix[:16]) if ordered else ()
+                out_min = max(len(out_prefix), min_len if ordered else (1 if min_len > 0 else 0))
                 return replace(
                     combine(*elts),
                     ref=ref,
-                    prefix_items=tuple(prefix[:16]) if ordered else (),
+                    prefix_items=out_prefix,
                     unknown_length=True,
+                    min_length=out_min,
+                    max_length=max_len,
                     suffix_marks=combine(*tail_sources).marks if ordered else combine(*elts).marks,
                 )
             if not exact:
+                out_prefix = tuple(prefix[:512]) if ordered else ()
+                out_min = max(len(out_prefix), min_len if ordered else (1 if min_len > 0 else 0))
                 return replace(
                     combine(*elts),
                     ref=ref,
-                    prefix_items=tuple(prefix[:512]) if ordered else (),
+                    prefix_items=out_prefix,
                     unknown_length=True,
+                    min_length=out_min,
+                    max_length=max_len,
                     suffix_marks=combine(*tail_sources).marks if ordered else combine(*elts).marks,
                 )
             return replace(combine(*elts), ref=ref, items=tuple(items))
