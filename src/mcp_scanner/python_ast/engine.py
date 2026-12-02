@@ -346,7 +346,9 @@ class Frame:
         self.emit(node, "worker_capability", symbol=name)
 
     def concatenate(self, first, second):
-        ordered_second = second.ref in ORDERED_SEQUENCE_REFS
+        ordered_second = second.ref in ORDERED_SEQUENCE_REFS or (
+            second.ref == "set" and not second.unknown_length and len(second.items) <= 1
+        )
         first_exact = not first.unknown_length and (bool(first.items) or not first.marks)
         second_exact = ordered_second and not second.unknown_length and (bool(second.items) or not second.marks)
         if first_exact and second_exact:
@@ -843,7 +845,7 @@ class Frame:
     def _expand_call_args(self, arg_nodes) -> list[list[Value]]:
         variants: list[list[Value]] = [[]]
         capped = False
-        for idx, arg in enumerate(arg_nodes):
+        for arg in arg_nodes:
             value = self.value(arg)
             if not isinstance(arg, ast.Starred):
                 for variant in variants:
@@ -857,20 +859,51 @@ class Frame:
                 for variant in variants:
                     variant.extend(value.items)
                 continue
+            if not value.unknown_length and value.ref == "set" and len(value.items) > 1:
+                el = value.items[0]
+                for item in value.items[1:]:
+                    el = joined(el, item)
+                distinct_constants = all(item.constant is not None for item in value.items)
+                if distinct_constants:
+                    try:
+                        distinct_constants = len({(type(item.constant), item.constant) for item in value.items}) == len(value.items)
+                    except TypeError:
+                        distinct_constants = False
+                if distinct_constants:
+                    repeat = len(value.items)
+                    if repeat > 16:
+                        capped = True
+                        repeat = 16
+                    for variant in variants:
+                        variant.extend([el] * repeat)
+                    continue
+                if len(value.items) > 3:
+                    capped = True
+                counts = tuple(range(1, min(len(value.items), 3) + 1))
+                expanded = [
+                    [*variant, *([el] * count)]
+                    for variant in variants
+                    for count in counts
+                ]
+                if len(expanded) > 4:
+                    capped = True
+                    variants = [expanded[0], *expanded[1:-1][:2], expanded[-1]][:4]
+                else:
+                    variants = expanded
+                continue
             prefix = value.prefix_items if value.ref in ORDERED_SEQUENCE_REFS else ()
             if value.ref in ORDERED_SEQUENCE_REFS and (value.unknown_length or value.prefix_items or value.suffix_marks):
                 tail = Value(marks=value.suffix_marks)
             else:
                 tail = combine(value)
-            extra_counts = (0, 1, 2) if idx < len(arg_nodes) - 1 else (0, 1)
             expanded = [
                 [*variant, *prefix, *([tail] * count)]
                 for variant in variants
-                for count in extra_counts
+                for count in (0, 1, 2)
             ]
             if len(expanded) > 4:
                 capped = True
-                variants = [expanded[0], expanded[-1], *expanded[1:-1]][:4]
+                variants = [expanded[0], *expanded[1:-1][:2], expanded[-1]][:4]
             else:
                 variants = expanded
         if capped:
@@ -991,17 +1024,46 @@ class Frame:
             if len(arg_variants) == 1:
                 return self._invoke_call(node, name, recv, callee, arg_variants[0], kw)
             initial = self.env
+            orig_instances = {k: v for k, v in initial.items() if v.ref in self.engine.index.classes}
+            orig_self = self.method_self
+            preserved_keys = set(orig_instances)
             returns: list[Value] = []
             paths: list[dict[str, Value]] = []
+            self_variants: list[Value] = []
             for call_args in arg_variants:
-                self.env = initial.copy()
+                memo: dict[int, object] = {}
+                self.env = deepcopy(initial, memo)
+                variant_recv = deepcopy(recv, memo)
+                variant_callee = deepcopy(callee, memo)
+                variant_args = deepcopy(call_args, memo)
+                variant_kw = deepcopy(kw, memo)
+                if orig_self is not None:
+                    self.method_self = deepcopy(orig_self, memo)
+                expected_copies = {k: memo.get(id(orig_instances[k])) for k in preserved_keys}
                 try:
-                    returns.append(self._invoke_call(node, name, recv, callee, call_args, kw, possible=True))
+                    returns.append(
+                        self._invoke_call(node, name, variant_recv, variant_callee, variant_args, variant_kw, possible=True)
+                    )
                 except DeferredCall:
                     self.deferred = True
                     continue
+                preserved_keys = {k for k in preserved_keys if self.env.get(k) is expected_copies.get(k)}
                 paths.append(self.env)
+                if orig_self is not None and self.method_self is not None:
+                    self_variants.append(self.method_self)
+            self.method_self = orig_self
             self.merge_paths(initial, paths)
+            if orig_self is not None and self_variants:
+                merged_self = self_variants[0]
+                for alt_self in self_variants[1:]:
+                    merged_self = joined(merged_self, alt_self)
+                orig_self.fields.clear()
+                orig_self.fields.update(merged_self.fields)
+            for k in preserved_keys:
+                if k in initial and initial[k].ref == orig_instances[k].ref:
+                    orig_instances[k].fields.clear()
+                    orig_instances[k].fields.update(initial[k].fields)
+                    initial[k] = orig_instances[k]
             if not returns:
                 raise DeferredCall
             result = returns[0]
@@ -1148,8 +1210,11 @@ class Frame:
                     return replace(combine(val), unresolved_callable=True)
             if isinstance(key, int) and val.ref != "set" and not val.unknown_length and -len(val.items) <= key < len(val.items):
                 return val.items[key]
-            if isinstance(key, int) and val.ref in ORDERED_SEQUENCE_REFS and val.unknown_length and 0 <= key < len(val.prefix_items):
-                return val.prefix_items[key]
+            if isinstance(key, int) and val.ref in ORDERED_SEQUENCE_REFS and val.unknown_length:
+                if 0 <= key < len(val.prefix_items):
+                    return val.prefix_items[key]
+                if key >= len(val.prefix_items):
+                    return Value(marks=val.suffix_marks)
             return combine(val)
         if isinstance(node, ast.BinOp):
             a, b = self.value(node.left), self.value(node.right)

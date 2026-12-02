@@ -132,9 +132,12 @@ def mutation(name, recv, args, kw):
     mode = None
     if name in {"open", "builtins.open", "io.open", "pathlib.Path.open"}:
         pos = 0 if name == "pathlib.Path.open" else 1
-        mode = kw.get("mode", args[pos] if pos < len(args) else Value()).constant
-        if isinstance(mode, str) and any(ch in mode for ch in "wax"):
-            return "truncate" if "w" in mode else "write"
+        mode_val = kw.get("mode", args[pos] if pos < len(args) else Value())
+        modes = (mode_val.constant,) if isinstance(mode_val.constant, str) else mode_val.string_options
+        if any("w" in m for m in modes):
+            return "truncate"
+        if any(any(ch in m for ch in "ax") for m in modes):
+            return "write"
     if name in {"io.file.write", "io.file.writelines", "io.file.truncate"}:
         return "replace/delete" if name == "io.file.truncate" else "write"
     if name.startswith("sqlite3.") and name.rsplit(".", 1)[-1] in {"execute", "executemany", "executescript"}:
@@ -160,9 +163,10 @@ def process(frame, node, name, args, kw):
     shell = name in SHELL or kw.get("shell", Value()).constant is True
     executable = kw.get("executable", Value())
     first = command.items[0] if command.items else (command.prefix_items[0] if command.prefix_items else command)
-    controlling = combine(command if shell and not command.items else first, executable)
+    has_seq_first = bool(command.items) or (command.ref in ORDERED_SEQUENCE_REFS and bool(command.prefix_items))
+    controlling = combine(command if shell and not has_seq_first else first, executable)
     posix_shell = executable.constant in {"/bin/sh", "/bin/bash", "/bin/dash"}
-    shell_argv = plain_shell_argv(command, posix_shell=posix_shell) if shell and not command.items else ()
+    shell_argv = plain_shell_argv(command, posix_shell=posix_shell) if shell and not has_seq_first else ()
     # A shell-quoted value still controls executable selection when it is the whole command.
     steps = (controlling.marks.get("input") or controlling.marks.get("quoted")
              or controlling.marks.get("shell_safe_arg"))
@@ -185,20 +189,21 @@ def process(frame, node, name, args, kw):
     if not all(isinstance(item, str) for item in fixed_argv):
         fixed_argv = []
     command_text = command.constant if isinstance(command.constant, str) else None
-    if shell and command.items and fixed_argv:
-        command_text = fixed_argv[0]
+    if shell and has_seq_first and isinstance(first.constant, str):
+        command_text = first.constant
     effect = None
     branch_step = ()
     default_executable = "executable" not in kw or any(
         option.arg == "executable" and isinstance(option.value, ast.Constant) and option.value.value is None
         for option in node.keywords
     )
+    shell_options = first.string_options if has_seq_first else command.string_options
     if default_executable or isinstance(executable.constant, str):
         effect = fixed_process_effect(command_text, fixed_argv, shell=shell, executable=executable.constant)
-        if effect is None and shell and command.string_options:
+        if effect is None and shell and shell_options:
             effects = [
                 fixed_process_effect(text, (), shell=True, executable=executable.constant)
-                for text in command.string_options
+                for text in shell_options
             ]
             effect = next((possible for possible in effects if possible is not None), None)
             if effect and any(possible != effect for possible in effects):
@@ -341,9 +346,10 @@ def call(frame, node: ast.Call, name: str, recv: Value, args, kw) -> Value:
         path = recv if name == "pathlib.Path.open" else kw.get("file", first)
         mode_position = 0 if name == "pathlib.Path.open" else 1
         fallback_mode = args[mode_position] if len(args) > mode_position else Value(constant="r")
-        mode = kw.get("mode", fallback_mode).constant
-        writable = isinstance(mode, str) and any(flag in mode for flag in "wax+")
-        if isinstance(mode, str) and any(flag in mode for flag in "wx"):
+        mode_val = kw.get("mode", fallback_mode)
+        modes = (mode_val.constant,) if isinstance(mode_val.constant, str) else mode_val.string_options
+        writable = any(any(flag in m for flag in "wax+") for m in modes)
+        if any(any(flag in m for flag in "wx") for m in modes):
             path_node = (
                 node.func.value
                 if name == "pathlib.Path.open" and isinstance(node.func, ast.Attribute)

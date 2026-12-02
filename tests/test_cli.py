@@ -504,6 +504,28 @@ def test_clean_scan_summary_scope_partial(plain_output: bool) -> None:
     render_scan_summary(mixed_partial_report, stream=render_buf, no_color=plain_output, show_banner=False)
     assert _P_PARTIAL_SCOPE in render_buf.getvalue()
 
+    js_relation_partial_report = ScanReport(
+        input_provenance=InputProvenance("demo", "local_directory", "js-with-parser", "sha256:jsp"),
+        scan_status="complete",
+        policy_status="pass",
+        scanner=ScannerIdentity(
+            engines=[
+                {"name": "p_offline_relations", "status": "partial"},
+                {"name": "p_tool_description", "status": "complete"},
+            ]
+        ),
+        coverage=CoverageInfo(
+            surfaces={
+                "js_ts_code": "scanned",
+                "p_tool_description": "scanned",
+                "p_tool_result": "none_found",
+            }
+        ),
+    )
+    rel_buf = StringIO()
+    render_scan_summary(js_relation_partial_report, stream=rel_buf, no_color=plain_output, show_banner=False)
+    assert _P_PARTIAL_SCOPE in rel_buf.getvalue()
+
 
 @pytest.fixture
 def taxonomy_report() -> ScanReport:

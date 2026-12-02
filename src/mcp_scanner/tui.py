@@ -730,11 +730,15 @@ def _clean_scope_line(report: ScanReport) -> str:
     has_partial = any(status == "partial" for status in p_surface_states) or any(
         engine.get("status") == "partial" for engine in p_surface_engines
     )
+    relation_incomplete = any(
+        engine.get("name") == "p_offline_relations" and engine.get("status") in {"partial", "failed"}
+        for engine in report.scanner.engines
+    )
     has_measured = any(status in {"scanned", "none_found"} for status in p_surface_states) or any(
         engine.get("status") == "complete" for engine in p_surface_engines
     )
     has_unmeasured = any(status in {"unmeasured", "failed"} for status in p_surface_states)
-    if has_partial or (has_measured and has_unmeasured):
+    if has_partial or (has_measured and (has_unmeasured or relation_incomplete)):
         return "Scope: static M/C/S/P(partial)/exec/supply-chain inspected (partial P coverage; runtime-only behavior not executed)."
     if has_measured:
         return "Scope: static M/C/S/P/exec/supply-chain inspected (runtime-only behavior not executed)."
