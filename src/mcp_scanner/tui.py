@@ -727,11 +727,18 @@ def _clean_scope_line(report: ScanReport) -> str:
         for engine in report.scanner.engines
         if engine.get("name", "").startswith("p_") and engine.get("name") != "p_offline_relations"
     ]
-    if any(status in {"scanned", "none_found", "partial"} for status in p_surface_states) or any(
-        engine.get("status") in {"complete", "partial"} for engine in p_surface_engines
-    ):
+    has_partial = any(status == "partial" for status in p_surface_states) or any(
+        engine.get("status") == "partial" for engine in p_surface_engines
+    )
+    has_measured = any(status in {"scanned", "none_found"} for status in p_surface_states) or any(
+        engine.get("status") == "complete" for engine in p_surface_engines
+    )
+    has_unmeasured = any(status in {"unmeasured", "failed"} for status in p_surface_states)
+    if has_partial or (has_measured and has_unmeasured):
+        return "Scope: static M/C/S/P(partial)/exec/supply-chain inspected (partial P coverage; runtime-only behavior not executed)."
+    if has_measured:
         return "Scope: static M/C/S/P/exec/supply-chain inspected (runtime-only behavior not executed)."
-    if any(status in {"unmeasured", "failed"} for status in p_surface_states):
+    if has_unmeasured:
         return "Scope: static M/C/S/exec/supply-chain inspected (prompt poisoning P unmeasured; runtime not evaluated)."
     return "Scope: static M/C/S/exec/supply-chain only (prompt poisoning P disabled; runtime not evaluated)."
 

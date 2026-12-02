@@ -10,12 +10,14 @@ from typing import Any
 from ..models import TraceStep
 
 _SHELL_WORD = re.compile(r"[A-Za-z0-9_.:\-]+")
+ORDERED_SEQUENCE_REFS = frozenset({"list", "tuple", "sequence"})
 
 @dataclass
 class Value:
     constant: Any = None
     ref: str = ""
     marks: dict[str, tuple[TraceStep, ...]] = field(default_factory=dict)
+    suffix_marks: dict[str, tuple[TraceStep, ...]] = field(default_factory=dict)
     temporary_path: bool = False
     self_created: bool = False
     string_options: tuple[str, ...] = ()
@@ -35,7 +37,12 @@ class Value:
         return replace(self, marks={**self.marks, name: (step,)})
 
     def through(self, step: TraceStep) -> Value:
-        return replace(self, marks={k: (v + (step,))[:24] for k, v in self.marks.items()})
+        suffix = (
+            {k: (v + (step,))[:24] for k, v in self.suffix_marks.items()}
+            if self.suffix_marks
+            else {}
+        )
+        return replace(self, marks={k: (v + (step,))[:24] for k, v in self.marks.items()}, suffix_marks=suffix)
 
     def guarded(self, name: str, step: TraceStep) -> Value:
         marks = dict(self.marks)
@@ -82,6 +89,19 @@ def within_temporary_path(base: Value, components: Iterable[Value]) -> bool:
     return True
 
 
+def _tail_marks(value: Value, common: int) -> dict[str, tuple[TraceStep, ...]]:
+    if not value.unknown_length:
+        if value.items:
+            return combine(*value.items[common:]).marks
+        return value.marks if common == 0 else {}
+    parts = [Value(marks=value.suffix_marks)]
+    if value.prefix_items:
+        parts.extend(value.prefix_items[common:])
+    elif common == 0 and value.marks:
+        parts.append(Value(marks=value.marks))
+    return combine(*parts).marks
+
+
 def joined(left: Value, right: Value) -> Value:
     if left is right:
         return left
@@ -96,6 +116,8 @@ def joined(left: Value, right: Value) -> Value:
         result.text_kind = left.text_type()
     if left.ref == right.ref:
         result.ref = left.ref
+    elif left.ref in ORDERED_SEQUENCE_REFS and right.ref in ORDERED_SEQUENCE_REFS:
+        result.ref = "sequence"
     if left.constant == right.constant:
         result.constant = left.constant
     if result.constant is None:
@@ -105,17 +127,22 @@ def joined(left: Value, right: Value) -> Value:
             alternatives = tuple(dict.fromkeys((*options_left, *options_right)))
             if len(alternatives) <= 8 and all(len(option) <= 4096 for option in alternatives):
                 result.string_options = alternatives
-    if result.ref in {"list", "tuple", "set"}:
+    if result.ref in ORDERED_SEQUENCE_REFS or result.ref == "set":
         if not left.unknown_length and not right.unknown_length and len(left.items) == len(right.items):
             result.items = tuple(joined(a, b) for a, b in zip(left.items, right.items))
         else:
             result.unknown_length = True
-            if result.ref in {"list", "tuple"}:
+            common = 0
+            if result.ref in ORDERED_SEQUENCE_REFS:
                 left_p = left.prefix_items if left.unknown_length else left.items
                 right_p = right.prefix_items if right.unknown_length else right.items
                 if left_p and right_p:
                     common = min(len(left_p), len(right_p))
                     result.prefix_items = tuple(joined(a, b) for a, b in zip(left_p[:common], right_p[:common]))
+            result.suffix_marks = combine(
+                Value(marks=_tail_marks(left, common)),
+                Value(marks=_tail_marks(right, common)),
+            ).marks
     if left.fields or right.fields:
         result.fields = {k: joined(left.fields.get(k, Value()), right.fields.get(k, Value()))
                          for k in left.fields.keys() | right.fields.keys()}

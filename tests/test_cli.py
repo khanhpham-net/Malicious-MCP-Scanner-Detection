@@ -400,6 +400,9 @@ def plain_output(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 
 
 _P_ENABLED_SCOPE = "Scope: static M/C/S/P/exec/supply-chain inspected (runtime-only behavior not executed)."
+_P_PARTIAL_SCOPE = (
+    "Scope: static M/C/S/P(partial)/exec/supply-chain inspected (partial P coverage; runtime-only behavior not executed)."
+)
 _P_UNMEASURED_SCOPE = (
     "Scope: static M/C/S/exec/supply-chain inspected (prompt poisoning P unmeasured; runtime not evaluated)."
 )
@@ -475,6 +478,31 @@ def test_clean_scan_summary_scope_unmeasured(plain_output: bool) -> None:
     render_buf = StringIO()
     render_scan_summary(js_unmeasured_report, stream=render_buf, no_color=plain_output, show_banner=False)
     assert _P_UNMEASURED_SCOPE in render_buf.getvalue()
+
+
+def test_clean_scan_summary_scope_partial(plain_output: bool) -> None:
+    mixed_partial_report = ScanReport(
+        input_provenance=InputProvenance("demo", "local_directory", "mixed", "sha256:mixed"),
+        scan_status="complete",
+        policy_status="pass",
+        scanner=ScannerIdentity(
+            engines=[
+                {"name": "p_offline_relations", "status": "partial"},
+                {"name": "p_tool_description", "status": "partial"},
+            ]
+        ),
+        coverage=CoverageInfo(
+            surfaces={
+                "tools": "scanned",
+                "js_ts_code": "scanned",
+                "p_tool_description": "partial",
+                "p_tool_result": "partial",
+            }
+        ),
+    )
+    render_buf = StringIO()
+    render_scan_summary(mixed_partial_report, stream=render_buf, no_color=plain_output, show_banner=False)
+    assert _P_PARTIAL_SCOPE in render_buf.getvalue()
 
 
 @pytest.fixture

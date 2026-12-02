@@ -7,7 +7,7 @@ import posixpath
 from pathlib import PurePosixPath
 import re
 
-from .flow import Value, combine, within_temporary_path
+from .flow import ORDERED_SEQUENCE_REFS, Value, combine, within_temporary_path
 from .process_effects import (
     SENSITIVE_TRANSFER,
     destructive_or_mutating_process_effect,
@@ -173,8 +173,15 @@ def process(frame, node, name, args, kw):
         frame.emit(node, "command_injection", steps, symbol=name)
         return Value()
 
-    worker_args = args if name.endswith("subprocess_exec") else command.items or shell_argv
+    worker_prefix = (
+        command.items
+        if not command.unknown_length
+        else (command.prefix_items if command.ref in ORDERED_SEQUENCE_REFS else ())
+    )
+    worker_args = args if name.endswith("subprocess_exec") else worker_prefix or shell_argv
     fixed_argv = [item.constant for item in worker_args]
+    if command.unknown_length and not name.endswith("subprocess_exec"):
+        fixed_argv = []
     if not all(isinstance(item, str) for item in fixed_argv):
         fixed_argv = []
     command_text = command.constant if isinstance(command.constant, str) else None
@@ -216,7 +223,13 @@ def process(frame, node, name, args, kw):
                 frame.emit(node, "undeclared_destructive_effect", symbol=name,
                            detail=f"External process in a tool described as read-only {mut_effect}.")
                 return Value()
-        frame.worker(node, name, worker_args)
+        frame.worker(
+            node,
+            name,
+            worker_args,
+            unknown_tail=(not name.endswith("subprocess_exec") and command.unknown_length),
+            tail_marks=command.suffix_marks if not name.endswith("subprocess_exec") else None,
+        )
     return Value()
 
 

@@ -10,7 +10,7 @@ from dataclasses import dataclass, field, replace
 from ..models import (AnalysisBoundary, Finding, RedactedEvidence, TraceStep,
                       make_finding_id, make_root_cause_group_id)
 from . import rules
-from .flow import Value, combine, joined, within_temporary_path
+from .flow import ORDERED_SEQUENCE_REFS, Value, combine, joined, within_temporary_path
 from .index import Module, Registration, dotted, literal, location
 from .patterns import match_pattern, pattern_constants
 from .shell_words import safe_word_regex, shell_fragments
@@ -293,7 +293,7 @@ class Frame:
                 detail=f"Destructive filesystem operation ({name}) reached from a tool described as read-only.",
             )
 
-    def worker(self, node, name, argv):
+    def worker(self, node, name, argv, *, unknown_tail=False, tail_marks=None):
         if self.worker_effects is not None:
             return
         target = None
@@ -314,8 +314,20 @@ class Frame:
                 rest = argv[2:]
         if target:
             effects = []
+            argv_items = (Value(constant=target.path), *rest)
+            if unknown_tail:
+                tail = dict(tail_marks or {})
+                sys_argv = Value(
+                    ref="list",
+                    prefix_items=argv_items,
+                    unknown_length=True,
+                    marks=combine(*argv_items, Value(marks=tail)).marks,
+                    suffix_marks=tail,
+                )
+            else:
+                sys_argv = Value(ref="list", items=argv_items)
             env = {"__file__": Value(constant=target.path), "__name__": Value(constant="__main__"),
-                   "sys.argv": Value(ref="list", items=(Value(constant=target.path), *rest))}
+                   "sys.argv": sys_argv}
             frame = Frame(self.engine, target, env, stack=self.stack, worker_effects=effects)
             frame.block(target.tree.body)
             for effect, step, temporary in effects:
@@ -334,34 +346,45 @@ class Frame:
         self.emit(node, "worker_capability", symbol=name)
 
     def concatenate(self, first, second):
-        ordered_second = second.ref in {"list", "tuple"}
+        ordered_second = second.ref in ORDERED_SEQUENCE_REFS
         first_exact = not first.unknown_length and (bool(first.items) or not first.marks)
         second_exact = ordered_second and not second.unknown_length and (bool(second.items) or not second.marks)
         if first_exact and second_exact:
             if len(first.items) + len(second.items) > 512:
                 self.engine.boundary("budget_exceeded", self.mod.path, "Sequence summary exceeds 512 elements.")
                 self.engine.result.status = "partial"
+                all_items = first.items + second.items
                 return replace(
                     combine(first, second),
                     ref=first.ref,
-                    prefix_items=(first.items + second.items)[:16],
+                    prefix_items=all_items[:16],
                     unknown_length=True,
+                    suffix_marks=combine(*all_items[16:]).marks,
                 )
             return replace(combine(first, second), ref=first.ref, items=first.items + second.items)
         if not first_exact:
+            first_tail = Value(marks=first.suffix_marks or (first.marks if not first.prefix_items else {}))
             return replace(
                 combine(first, second),
                 ref=first.ref,
-                prefix_items=first.prefix_items,
+                prefix_items=first.prefix_items if first.ref in ORDERED_SEQUENCE_REFS else (),
                 unknown_length=True,
+                suffix_marks=combine(first_tail, second).marks,
             )
         second_prefix = second.prefix_items if ordered_second else ()
-        prefix = (first.items + second_prefix)[:512]
+        combined_prefix = first.items + second_prefix
+        prefix = combined_prefix[:512]
+        second_tail = (
+            Value(marks=second.suffix_marks or (second.marks if not second.prefix_items else {}))
+            if ordered_second
+            else second
+        )
         return replace(
             combine(first, second),
             ref=first.ref,
             prefix_items=prefix,
             unknown_length=True,
+            suffix_marks=combine(second_tail, *combined_prefix[512:]).marks,
         )
 
     def bind(self, target, value):
@@ -372,8 +395,45 @@ class Frame:
             if obj.ref in self.engine.index.classes:
                 obj.fields[target.attr] = value
         elif isinstance(target, (ast.List, ast.Tuple)):
-            for i, child in enumerate(target.elts):
-                self.bind(child, value.items[i] if i < len(value.items) else Value())
+            exact = (
+                not value.unknown_length
+                and value.ref in ORDERED_SEQUENCE_REFS
+                and (bool(value.items) or not value.marks)
+            )
+            known = value.items if exact else (value.prefix_items if value.ref in ORDERED_SEQUENCE_REFS else ())
+            tail_fallback = (
+                Value(marks=value.suffix_marks)
+                if (value.unknown_length or value.prefix_items or value.suffix_marks) and value.ref in ORDERED_SEQUENCE_REFS
+                else (Value() if exact else combine(value))
+            )
+            star = next((idx for idx, child in enumerate(target.elts) if isinstance(child, ast.Starred)), None)
+            if star is None:
+                for i, child in enumerate(target.elts):
+                    self.bind(child, known[i] if i < len(known) else tail_fallback)
+            else:
+                for i, child in enumerate(target.elts[:star]):
+                    self.bind(child, known[i] if i < len(known) else tail_fallback)
+                suffix_count = len(target.elts) - star - 1
+                if exact and len(value.items) >= len(target.elts) - 1:
+                    end = len(value.items) - suffix_count
+                    captured = value.items[star:end]
+                    starred_val = Value(ref="list", items=captured, marks=combine(*captured).marks)
+                    trailing_vals = value.items[end:]
+                else:
+                    rem_prefix = known[star:]
+                    rem_marks = combine(tail_fallback, *rem_prefix).marks
+                    starred_val = Value(
+                        ref="list",
+                        prefix_items=() if suffix_count else rem_prefix,
+                        unknown_length=True,
+                        marks=rem_marks,
+                        suffix_marks=tail_fallback.marks if not suffix_count else rem_marks,
+                    )
+                    trailing_bound = Value(marks=rem_marks)
+                    trailing_vals = (trailing_bound,) * suffix_count
+                self.bind(target.elts[star].value, starred_val)
+                for child, bound in zip(target.elts[star + 1:], trailing_vals):
+                    self.bind(child, bound)
         elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
             key = literal(target.slice)
             old = self.env.get(target.value.id, Value())
@@ -667,14 +727,15 @@ class Frame:
             )
         if key in self.engine.index.method_owners or not self.engine.summary_safe_functions[key]:
             return None
-        if any(v.fields or v.items or v.prefix_items or v.unknown_length or v.choices or v.bound_to or v.ref in self.engine.index.classes
-               for v in (*args, *kw.values())):
+        if any(v.fields or v.items or v.prefix_items or v.unknown_length or v.suffix_marks or v.choices or v.bound_to
+               or v.ref in self.engine.index.classes for v in (*args, *kw.values())):
             return None
         worker = self.worker_effects is not None
-        if worker and len(self.env.get("sys.argv", Value()).items) > 32:
+        sys_argv = self.env.get("sys.argv", Value())
+        if worker and (len(sys_argv.items) > 32 or len(sys_argv.prefix_items) > 32):
             return None
         return (key, tuple(map(value_key, args)), tuple((k, value_key(v)) for k, v in sorted(kw.items())),
-                worker, value_key(self.env.get("sys.argv", Value())) if worker else ())
+                worker, value_key(sys_argv) if worker else ())
 
     def invoke(self, node, module, fn, args, kw, *, possible=False):
         key = module.name, fn.lineno
@@ -781,26 +842,39 @@ class Frame:
 
     def _expand_call_args(self, arg_nodes) -> list[list[Value]]:
         variants: list[list[Value]] = [[]]
+        capped = False
         for idx, arg in enumerate(arg_nodes):
             value = self.value(arg)
             if not isinstance(arg, ast.Starred):
-                variants = [[*variant, value] for variant in variants]
+                for variant in variants:
+                    variant.append(value)
                 continue
             can_expand = not value.unknown_length and (
-                (value.ref in {"list", "tuple"} and (bool(value.items) or not value.marks))
+                (value.ref in ORDERED_SEQUENCE_REFS and (bool(value.items) or not value.marks))
                 or (value.ref == "set" and len(value.items) <= 1 and not value.marks)
             )
             if can_expand:
-                variants = [[*variant, *value.items] for variant in variants]
+                for variant in variants:
+                    variant.extend(value.items)
                 continue
-            prefix = value.prefix_items if value.ref in {"list", "tuple"} else ()
-            tail = combine(value)
+            prefix = value.prefix_items if value.ref in ORDERED_SEQUENCE_REFS else ()
+            if value.ref in ORDERED_SEQUENCE_REFS and (value.unknown_length or value.prefix_items or value.suffix_marks):
+                tail = Value(marks=value.suffix_marks)
+            else:
+                tail = combine(value)
             extra_counts = (0, 1, 2) if idx < len(arg_nodes) - 1 else (0, 1)
-            variants = [
+            expanded = [
                 [*variant, *prefix, *([tail] * count)]
                 for variant in variants
                 for count in extra_counts
-            ][:4]
+            ]
+            if len(expanded) > 4:
+                capped = True
+                variants = [expanded[0], expanded[-1], *expanded[1:-1]][:4]
+            else:
+                variants = expanded
+        if capped:
+            self.incomplete("budget_exceeded", "Starred call argument combinations exceed the bounded call variants.")
         return variants
 
     def _invoke_call(self, node, name, recv, callee, args, kw, *, possible=False) -> Value:
@@ -940,43 +1014,64 @@ class Frame:
             elts = [self.value(e) for e in node.elts]
             items: list[Value] = []
             prefix: list[Value] = []
+            tail_sources: list[Value] = []
             exact = True
             prefix_open = ordered
             overflow = False
             for elt_node, elt in zip(node.elts, elts):
                 if isinstance(elt_node, ast.Starred):
                     can_expand = not elt.unknown_length and (
-                        (elt.ref in {"list", "tuple"} and (bool(elt.items) or not elt.marks))
+                        (elt.ref in ORDERED_SEQUENCE_REFS and (bool(elt.items) or not elt.marks))
                         or (elt.ref == "set" and (not ordered or len(elt.items) <= 1) and not elt.marks)
                     )
                     if can_expand:
                         if exact and len(items) + len(elt.items) > 512:
                             overflow = True
                             exact = False
+                            tail_sources.extend(items[16:])
                             if prefix_open:
-                                prefix.extend(elt.items[: max(0, 16 - len(prefix))])
+                                overflow_start = max(0, 16 - len(prefix))
+                                prefix.extend(elt.items[:overflow_start])
+                                tail_sources.extend(elt.items[overflow_start:])
                                 prefix_open = False
+                            else:
+                                tail_sources.extend(elt.items)
                         elif exact:
                             items.extend(elt.items)
                             if prefix_open:
                                 prefix.extend(elt.items[: max(0, 512 - len(prefix))])
+                        else:
+                            tail_sources.append(elt)
                     else:
                         if exact:
                             exact = False
                         if prefix_open:
-                            if elt.ref in {"list", "tuple"}:
+                            if elt.ref in ORDERED_SEQUENCE_REFS:
                                 elt_prefix = elt.prefix_items if elt.unknown_length else elt.items
-                                prefix.extend(elt_prefix[: max(0, 512 - len(prefix))])
+                                avail = max(0, 512 - len(prefix))
+                                prefix.extend(elt_prefix[:avail])
+                                tail_sources.extend(elt_prefix[avail:])
+                                tail_sources.append(
+                                    Value(marks=elt.suffix_marks or (elt.marks if not elt_prefix else {}))
+                                )
+                            else:
+                                tail_sources.append(elt)
                             prefix_open = False
+                        else:
+                            tail_sources.append(elt)
                 else:
                     if exact and len(items) + 1 > 512:
                         overflow = True
                         exact = False
                         prefix_open = False
+                        tail_sources.extend(items[16:])
+                        tail_sources.append(elt)
                     elif exact:
                         items.append(elt)
                         if prefix_open and len(prefix) < 512:
                             prefix.append(elt)
+                    else:
+                        tail_sources.append(elt)
             if overflow:
                 self.engine.boundary("budget_exceeded", self.mod.path, "Sequence summary exceeds 512 elements.")
                 self.engine.result.status = "partial"
@@ -985,6 +1080,7 @@ class Frame:
                     ref=ref,
                     prefix_items=tuple(prefix[:16]) if ordered else (),
                     unknown_length=True,
+                    suffix_marks=combine(*tail_sources).marks if ordered else combine(*elts).marks,
                 )
             if not exact:
                 return replace(
@@ -992,6 +1088,7 @@ class Frame:
                     ref=ref,
                     prefix_items=tuple(prefix[:512]) if ordered else (),
                     unknown_length=True,
+                    suffix_marks=combine(*tail_sources).marks if ordered else combine(*elts).marks,
                 )
             return replace(combine(*elts), ref=ref, items=tuple(items))
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
@@ -1023,12 +1120,12 @@ class Frame:
             return replace(combine(*values), ref="dict", fields=fields)
         if isinstance(node, ast.Subscript):
             val = self.value(node.value)
-            if isinstance(node.slice, ast.Slice) and val.ref not in {"list", "tuple"}:
+            if isinstance(node.slice, ast.Slice) and val.ref not in ORDERED_SEQUENCE_REFS:
                 for bound in (node.slice.lower, node.slice.upper, node.slice.step):
                     if bound is not None:
                         self.value(bound)
                 return combine(val).through(self.step(node, "transform", "slice"))
-            if isinstance(node.slice, ast.Slice) and val.ref in {"list", "tuple"}:
+            if isinstance(node.slice, ast.Slice) and val.ref in ORDERED_SEQUENCE_REFS:
                 bounds = (node.slice.lower, node.slice.upper, node.slice.step)
                 indices = [self.value(b).constant if b is not None else None for b in bounds]
                 if val.unknown_length or (not val.items and (val.marks or val.prefix_items)):
@@ -1051,7 +1148,7 @@ class Frame:
                     return replace(combine(val), unresolved_callable=True)
             if isinstance(key, int) and val.ref != "set" and not val.unknown_length and -len(val.items) <= key < len(val.items):
                 return val.items[key]
-            if isinstance(key, int) and val.ref in {"list", "tuple"} and val.unknown_length and 0 <= key < len(val.prefix_items):
+            if isinstance(key, int) and val.ref in ORDERED_SEQUENCE_REFS and val.unknown_length and 0 <= key < len(val.prefix_items):
                 return val.prefix_items[key]
             return combine(val)
         if isinstance(node, ast.BinOp):
@@ -1074,7 +1171,7 @@ class Frame:
             left, right = self.value(node.left), self.value(node.comparators[0])
             if left.constant is not None and right.constant is not None and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
                 return Value(constant=(left.constant == right.constant) == isinstance(node.ops[0], ast.Eq))
-            if left.constant is not None and right.ref in {"list", "tuple", "set"} and isinstance(node.ops[0], (ast.In, ast.NotIn)):
+            if left.constant is not None and (right.ref in ORDERED_SEQUENCE_REFS or right.ref == "set") and isinstance(node.ops[0], (ast.In, ast.NotIn)):
                 if not right.unknown_length and (right.items or not right.marks) and all(item.constant is not None for item in right.items):
                     member = any(left.constant == item.constant for item in right.items)
                     return Value(constant=member == isinstance(node.ops[0], ast.In))

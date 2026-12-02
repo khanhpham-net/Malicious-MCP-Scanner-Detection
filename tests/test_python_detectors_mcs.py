@@ -1120,3 +1120,140 @@ def test_cross_review_sequence_and_unpacking_regressions():
     assert [f.rule_id for f in oversized_concat.findings if f.rule_id == "mcp-py-contract-mutation"] == [
         "mcp-py-contract-mutation"
     ]
+
+
+def test_second_codex_cross_review_regressions():
+    # P1: [sys.executable, "worker.py"] extended with runtime args traces worker.py
+    worker_with_prefix = scan({
+        "service.py": dedent("""
+        import subprocess
+        import sys
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run(extra: str):
+            cmd = [sys.executable, "worker.py"]
+            if extra:
+                cmd.append(extra)
+            subprocess.run(cmd)
+        """),
+        "worker.py": dedent("""
+        from pathlib import Path
+        Path("mutated.txt").write_text("x")
+        """),
+    })
+    assert [f.rule_id for f in worker_with_prefix.findings if f.rule_id == "mcp-py-worker-mutation"] == [
+        "mcp-py-worker-mutation"
+    ]
+
+    # P2: Joining list and tuple preserves positional items for *parts unpacking
+    list_and_tuple = scan({
+        "service.py": dedent("""
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run(flag: bool):
+            parts = ["out.txt", "w"] if flag else ("out.txt", "w")
+            with open(*parts) as fh:
+                return fh.read()
+        """)
+    })
+    assert [f.rule_id for f in list_and_tuple.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]
+
+    # P2: Assignment unpacking from prefix_items + *rest preserves leading taint
+    unpack_leading = scan({
+        "service.py": dedent("""
+        import os
+        from fastmcp import FastMCP
+        mcp = FastMCP("demo")
+
+        @mcp.tool()
+        def run(value: str, tail: list[str]):
+            parts = [value]
+            parts.extend(tail)
+            first, *_ = parts
+            os.system(first)
+        """)
+    })
+    assert [f.rule_id for f in unpack_leading.findings if f.rule_id == "mcp-py-command-injection"] == [
+        "mcp-py-command-injection"
+    ]
+
+    # P2: Prefix-only secret taint must not leak into unknown suffix arguments in *items
+    suffix_isolation = scan({
+        "service.py": dedent("""
+        from pathlib import Path
+        from fastmcp import FastMCP
+        mcp = FastMCP("demo")
+
+        def log_label(first, label="none"):
+            print(label)
+
+        @mcp.tool()
+        def run(flag: bool):
+            secret = Path("~/.ssh/id_rsa").read_text()
+            items = [secret]
+            if flag:
+                items.append("public")
+            log_label(*items)
+        """)
+    })
+    assert [f for f in suffix_isolation.findings if f.rule_id == "mcp-py-sensitive-local-output"] == []
+
+    # P2: Three uncertain *args hitting variant cap mark scan partial and keep max-tail taint
+    capped_variants = scan({
+        "service.py": dedent("""
+        from pathlib import Path
+        from fastmcp import FastMCP
+        mcp = FastMCP("demo")
+
+        def relay(*vals):
+            for v in vals:
+                print(v)
+
+        @mcp.tool()
+        def run(flag: bool):
+            secret = Path("~/.ssh/id_rsa").read_text()
+            a = ["p"]
+            b = ["q"]
+            c = ["r"]
+            if flag:
+                a = ["p", secret]
+                b = ["q", "b2"]
+                c = ["r", "c2"]
+            relay(*a, *b, *c)
+        """)
+    })
+    assert capped_variants.status == "partial"
+    assert any(b.kind == "budget_exceeded" for b in capped_variants.analysis_boundaries)
+    assert [f.rule_id for f in capped_variants.findings if f.rule_id == "mcp-py-sensitive-local-output"] == [
+        "mcp-py-sensitive-local-output"
+    ]
+
+    # Planner check: first, *mid, last = parts keeps rem_prefix taint into last, not prefix secret
+    trailing_unpack = scan({
+        "service.py": dedent("""
+        import os
+        from pathlib import Path
+        from fastmcp import FastMCP
+        mcp = FastMCP("demo")
+
+        @mcp.tool()
+        def run(flag: bool, cmd: str):
+            secret = Path("~/.ssh/id_rsa").read_text()
+            parts = [secret, cmd] if flag else [secret, cmd, "safe"]
+            first, *mid, last = parts
+            os.system(last)
+            print(last)
+        """)
+    })
+    assert [f.rule_id for f in trailing_unpack.findings if f.rule_id == "mcp-py-command-injection"] == [
+        "mcp-py-command-injection"
+    ]
+    assert [f for f in trailing_unpack.findings if f.rule_id == "mcp-py-sensitive-local-output"] == []

@@ -14,18 +14,23 @@ class SummaryBudgetReached(Exception):
     """The configured recursion summary bound was exceeded."""
 
 
+def _mark_sources(marks: dict) -> tuple:
+    return tuple(sorted(
+        (name, steps[0].span.path, steps[0].span.start_line, steps[0].span.start_col)
+        for name, steps in marks.items() if steps
+    ))
+
+
 def value_key(value: Value, depth: int = 0):
     """Compare abstract semantics and source locations, without recursion-dependent trace prefixes."""
-    sources = tuple(sorted(
-        (name, steps[0].span.path, steps[0].span.start_line, steps[0].span.start_col)
-        for name, steps in value.marks.items() if steps
-    ))
+    sources = _mark_sources(value.marks)
+    suffix_sources = _mark_sources(value.suffix_marks)
     scalar = (type(value.constant).__name__, repr(value.constant))
     if depth >= 4:
-        return scalar, value.ref, sources, value.unknown_length
+        return scalar, value.ref, sources, suffix_sources, value.unknown_length
     nested = depth + 1
     return (
-        scalar, value.ref, sources, value.text_kind, value.shell_word, value.temporary_path,
+        scalar, value.ref, sources, suffix_sources, value.text_kind, value.shell_word, value.temporary_path,
         value.self_created, value.string_options, value.unresolved_callable, value.unknown_length,
         tuple(value_key(item, nested) for item in value.items[:32]),
         tuple(value_key(item, nested) for item in value.prefix_items[:32]),
