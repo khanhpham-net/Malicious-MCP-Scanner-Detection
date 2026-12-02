@@ -337,7 +337,16 @@ class Frame:
         if len(first.items) + len(second.items) > 512:
             self.engine.boundary("budget_exceeded", self.mod.path, "Sequence summary exceeds 512 elements.")
             self.engine.result.status = "partial"
-            return combine(first, second)
+            return replace(
+                combine(first, second),
+                ref=first.ref,
+                prefix_items=(first.items or first.prefix_items)[:16],
+            )
+        if not first.items and (first.prefix_items or first.marks):
+            return replace(combine(first, second), ref=first.ref, prefix_items=first.prefix_items)
+        if not second.items and (second.prefix_items or second.marks):
+            prefix = (first.items + second.prefix_items)[:512]
+            return replace(combine(first, second), ref=first.ref, prefix_items=prefix)
         return replace(combine(first, second), ref=first.ref, items=first.items + second.items)
 
     def bind(self, target, value):
@@ -643,7 +652,7 @@ class Frame:
             )
         if key in self.engine.index.method_owners or not self.engine.summary_safe_functions[key]:
             return None
-        if any(v.fields or v.items or v.choices or v.bound_to or v.ref in self.engine.index.classes
+        if any(v.fields or v.items or v.prefix_items or v.choices or v.bound_to or v.ref in self.engine.index.classes
                for v in (*args, *kw.values())):
             return None
         worker = self.worker_effects is not None
@@ -812,8 +821,14 @@ class Frame:
             args = []
             for arg in node.args:
                 value = self.value(arg)
-                if isinstance(arg, ast.Starred) and value.items:
-                    args.extend(value.items)
+                if isinstance(arg, ast.Starred):
+                    if value.items:
+                        args.extend(value.items)
+                    elif value.prefix_items:
+                        args.extend(value.prefix_items)
+                        args.append(combine(value))
+                    else:
+                        args.append(value)
                 else:
                     args.append(value)
             kw = {}
@@ -908,7 +923,7 @@ class Frame:
                         self.value(bound)
                 return combine(val).through(self.step(node, "transform", "slice"))
             if isinstance(node.slice, ast.Slice) and val.ref in {"list", "tuple"}:
-                if not val.items and val.marks:
+                if not val.items and (val.marks or val.prefix_items):
                     return combine(val).through(self.step(node, "transform", "slice"))
                 bounds = (node.slice.lower, node.slice.upper, node.slice.step)
                 indices = [self.value(b).constant if b is not None else None for b in bounds]
@@ -930,6 +945,8 @@ class Frame:
                     return replace(combine(val), unresolved_callable=True)
             if isinstance(key, int) and -len(val.items) <= key < len(val.items):
                 return val.items[key]
+            if isinstance(key, int) and not val.items and 0 <= key < len(val.prefix_items):
+                return val.prefix_items[key]
             return combine(val)
         if isinstance(node, ast.BinOp):
             a, b = self.value(node.left), self.value(node.right)
@@ -952,7 +969,7 @@ class Frame:
             if left.constant is not None and right.constant is not None and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
                 return Value(constant=(left.constant == right.constant) == isinstance(node.ops[0], ast.Eq))
             if left.constant is not None and right.ref in {"list", "tuple", "set"} and isinstance(node.ops[0], (ast.In, ast.NotIn)):
-                if all(item.constant is not None for item in right.items):
+                if (right.items or (not right.prefix_items and not right.marks)) and all(item.constant is not None for item in right.items):
                     member = any(left.constant == item.constant for item in right.items)
                     return Value(constant=member == isinstance(node.ops[0], ast.In))
             return Value()

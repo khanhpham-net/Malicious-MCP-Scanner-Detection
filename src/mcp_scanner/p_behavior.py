@@ -10,6 +10,7 @@ import ast
 from copy import deepcopy
 from dataclasses import dataclass, field
 import time
+import warnings
 
 from .models import Finding, SourceSpan, redact_secrets
 from .python_ast import PythonAnalysisResult
@@ -326,7 +327,9 @@ def specialize_handler(inventory, summary, arguments, *, deadline=None):
             if record.text is None:
                 problem("P_BEHAVIOR_SOURCE_UNAVAILABLE")
                 continue
-            tree = ast.parse(record.text.removeprefix("\ufeff"), filename=record.rel_path)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(record.text.removeprefix("\ufeff"), filename=record.rel_path)
             modules.append(Module(record.rel_path, module_name(record.rel_path), tree))
         index = Index(modules, tick)
         matches = [registration for registration in index.registrations

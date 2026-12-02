@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 from dataclasses import replace
 import time
+import warnings
 
 from .models import SourceSpan
 from .p_static import StaticText, UnresolvedValue
@@ -98,7 +99,9 @@ def extract_prompt_outputs(inventory,servers,*,deadline=None):
             record=extractor.records.get(span.path)
             if record is not None and record.text is not None:
                 try:
-                    ast.parse(record.text,filename=span.path)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", SyntaxWarning)
+                        ast.parse(record.text,filename=span.path)
                 except (SyntaxError,ValueError,RecursionError):
                     extractor.result.status="partial"
                     extractor.result.diagnostics.append({"code":"P_PROMPT_PARSE_ERROR","location":span.to_dict()})

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import json
 from pathlib import PurePosixPath, PureWindowsPath
 import time
+import warnings
 
 from .models import SourceSpan, TraceStep
 from .p_surface import SurfaceExtractionResult
@@ -70,7 +71,9 @@ class StaticValueResolver:
                 self.parsed[span.path] = None
             else:
                 try:
-                    tree = ast.parse(record.text.removeprefix("\ufeff"), filename=span.path)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", SyntaxWarning)
+                        tree = ast.parse(record.text.removeprefix("\ufeff"), filename=span.path)
                     module = Module(span.path, module_name(span.path), tree)
                     for node in tree.body:
                         if isinstance(node, (ast.Import, ast.ImportFrom)):

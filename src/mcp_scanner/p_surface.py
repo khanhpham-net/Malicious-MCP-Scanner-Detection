@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Literal, get_args
 
@@ -96,7 +97,9 @@ def extract_python_tool_descriptions(
                 nodes_by_path[span.path] = {}
             else:
                 try:
-                    tree = ast.parse(record.text.removeprefix("\ufeff"), filename=span.path)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", SyntaxWarning)
+                        tree = ast.parse(record.text.removeprefix("\ufeff"), filename=span.path)
                     nodes = {}
                     for node in ast.walk(tree):
                         if isinstance(node, (ast.Call, ast.Attribute, ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -142,7 +145,9 @@ def extract_python_tool_descriptions(
         record=records.get(path)
         if record is None or record.text is None:
             return None
-        tree=ast.parse(record.text.removeprefix("\ufeff"),filename=path)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree=ast.parse(record.text.removeprefix("\ufeff"),filename=path)
         module=Module(path,module_name(path),tree)
         env={"__file__":StaticPath(path,True)}
         for statement in tree.body:

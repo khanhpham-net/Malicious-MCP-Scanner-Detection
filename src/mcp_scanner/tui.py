@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from . import __version__
-from .models import ScanReport, utc_now_iso
+from .models import Finding, ScanReport, utc_now_iso
 from .scanner import run_scan
 from .source_inventory import IGNORED_DIRS, _is_link_or_junction
 
@@ -81,6 +81,13 @@ def _make_console(stream: TextIO | None = None, *, no_color: bool = False) -> An
         )
     except ImportError:
         return None
+
+
+def _rich_escape(text: str) -> str:
+    """Escape markup after a Rich console has been created."""
+    from rich.markup import escape
+
+    return escape(text)
 
 
 def normalize_user_path(raw: str) -> Path:
@@ -711,6 +718,84 @@ def _severity_rich_tag(severity: str) -> str:
     return "[dim]INFO[/dim]"
 
 
+def _clean_scope_line(report: ScanReport) -> str:
+    p_enabled = any(
+        engine.get("name", "").startswith("p_") and engine.get("status") != "skipped"
+        for engine in report.scanner.engines
+    ) or any(
+        surface.startswith("p_") and status != "skipped"
+        for surface, status in report.coverage.surfaces.items()
+    )
+    if p_enabled:
+        return "Scope: static M/C/S/P/exec/supply-chain inspected (runtime-only behavior not executed)."
+    return "Scope: static M/C/S/exec/supply-chain only (prompt poisoning P disabled; runtime not evaluated)."
+
+
+def _format_taxonomy_summary(report: ScanReport) -> str | None:
+    owasp_counts = getattr(report.executive_summary, "owasp_counts", None) or {}
+    atlas_counts = getattr(report.executive_summary, "atlas_counts", None) or {}
+    sections = []
+    for label, counts in (("OWASP", owasp_counts), ("ATLAS", atlas_counts)):
+        positive_counts = sorted(
+            ((key, count) for key, count in counts.items() if count > 0),
+            key=lambda item: (-item[1], item[0]),
+        )
+        if positive_counts:
+            entries = ", ".join(
+                f"{key.split(':', 1)[0] if label == 'OWASP' else key} ({count})"
+                for key, count in positive_counts
+            )
+            sections.append(f"{label}: {entries}")
+    return " · ".join(sections) or None
+
+
+def _format_top5_taxonomy_tag(finding: Finding | None) -> str:
+    if finding is None:
+        return ""
+    parts = []
+    owasp = getattr(finding, "owasp_mapping", None)
+    if owasp is not None and owasp.status == "mapped" and owasp.primary_id:
+        parts.append(owasp.primary_id)
+    atlas = getattr(finding, "mitre_atlas_mapping", None)
+    if atlas is not None and atlas.status == "mapped" and atlas.primary_technique_id:
+        parts.append(atlas.primary_technique_id)
+    return f"[{' | '.join(parts)}]" if parts else ""
+
+
+def _format_finding_owasp_line(finding: Finding) -> str:
+    mapping = finding.owasp_mapping
+    if mapping.status != "mapped" or not mapping.primary_id:
+        return mapping.status
+
+    line = mapping.primary_id
+    if mapping.primary_name:
+        line += f" ({mapping.primary_name})"
+    if mapping.secondary_ids:
+        line += f" (+{', '.join(mapping.secondary_ids)})"
+    if mapping.llm_top10_ids:
+        line += f" [{', '.join(mapping.llm_top10_ids)}]"
+    return line
+
+
+def _format_finding_atlas_line(finding: Finding) -> str | None:
+    mapping = getattr(finding, "mitre_atlas_mapping", None)
+    if mapping is None:
+        return None
+    if mapping.status != "mapped" or not mapping.primary_technique_id:
+        return mapping.status
+
+    line = mapping.primary_technique_id
+    if mapping.primary_technique_name:
+        line += f" ({mapping.primary_technique_name})"
+    if mapping.tactic_ids:
+        line += f" [{', '.join(mapping.tactic_ids)}]"
+    if mapping.secondary_technique_ids:
+        line += f" (+{', '.join(mapping.secondary_technique_ids)})"
+    if mapping.cisco_aitech_ids:
+        line += f" · Cisco: {', '.join(mapping.cisco_aitech_ids)}"
+    return line
+
+
 def render_scan_summary(
     report: ScanReport,
     *,
@@ -759,6 +844,7 @@ def render_scan_summary(
         cov_parts.append(f"{len(cov.skipped_budget)} budget-skipped")
     cov_parts.append(f"{report.telemetry.elapsed_seconds:.2f} s")
     coverage_display = " · ".join(cov_parts)
+    tax_line = _format_taxonomy_summary(report)
 
     actionable = [
         f for f in report.findings if f.kind != "capability_info" and f.severity != "info"
@@ -795,6 +881,8 @@ def render_scan_summary(
         )
         console.print(f"  [dim]Trust Score[/dim] [{score_color}]{score_text}[/{score_color}]")
         console.print(f"  [dim]Coverage   [/dim] {coverage_display}")
+        if tax_line:
+            console.print(f"  [dim]Taxonomy   [/dim] {_rich_escape(tax_line)}")
         console.print(f"[dim]{rule_line}[/dim]")
 
         if report.scan_status in {"partial", "failed"}:
@@ -824,20 +912,21 @@ def render_scan_summary(
                 cat = full_f.category if full_f is not None else "?"
                 comp = full_f.component if full_f is not None else ""
                 comp_suffix = f" ({comp})" if comp and comp != "unknown" else ""
+                tax_tag = _format_top5_taxonomy_tag(full_f)
+                tax_part = f" [bold cyan]{_rich_escape(tax_tag)}[/bold cyan]" if tax_tag else ""
                 console.print(
-                    f"  {idx}. {_severity_rich_tag(item.severity)} [bold #c084fc]\\[{cat}][/bold #c084fc] "
-                    f"{item.title}"
+                    f"  {idx}. {_severity_rich_tag(item.severity)} [bold #c084fc]\\[{cat}][/bold #c084fc]"
+                    f"{tax_part} {_rich_escape(item.title)}"
                 )
+                context = f"{item.location}{comp_suffix} · {item.impact_summary}"
                 console.print(
-                    f"     [dim]{item.location}{comp_suffix} · {item.impact_summary}[/dim]"
+                    f"     [dim]{_rich_escape(context)}[/dim]"
                 )
         else:
             if report.scan_status == "complete":
                 extra = f" ({info_count} informational item(s))" if info_count else ""
                 console.print(f"  [bold green]No actionable security findings detected{extra}.[/bold green]")
-                console.print(
-                    "  [dim]Scope: static M/C/S/exec/supply-chain only (prompt poisoning P & runtime not evaluated).[/dim]"
-                )
+                console.print(f"  [dim]{_clean_scope_line(report)}[/dim]")
             else:
                 console.print(
                     "  [yellow]No actionable findings in inspected files, but scan coverage is incomplete.[/yellow]"
@@ -860,6 +949,8 @@ def render_scan_summary(
         out.write(f"  Status      {status_upper} · Verdict {verdict_upper} (exit {exit_code})\n")
         out.write(f"  Trust Score {score_text}\n")
         out.write(f"  Coverage    {coverage_display}\n")
+        if tax_line:
+            out.write(f"  Taxonomy    {tax_line}\n")
         out.write(f"{rule_line}\n")
         if report.scan_status in {"partial", "failed"}:
             out.write(f"  Coverage / Scan Note: {ts.reason}\n")
@@ -871,16 +962,16 @@ def render_scan_summary(
                 cat = full_f.category if full_f is not None else "?"
                 comp = full_f.component if full_f is not None else ""
                 comp_suffix = f" ({comp})" if comp and comp != "unknown" else ""
+                tax_tag = _format_top5_taxonomy_tag(full_f)
+                tax_part = f" {tax_tag}" if tax_tag else ""
                 out.write(
-                    f"  {idx}. {item.severity.upper()} [{cat}] {item.title}\n"
+                    f"  {idx}. {item.severity.upper()} [{cat}]{tax_part} {item.title}\n"
                     f"     {item.location}{comp_suffix} · {item.impact_summary}\n"
                 )
         else:
             if report.scan_status == "complete":
                 out.write("  No actionable security findings detected.\n")
-                out.write(
-                    "  Scope: static M/C/S/exec/supply-chain only (prompt poisoning P & runtime not evaluated).\n"
-                )
+                out.write(f"  {_clean_scope_line(report)}\n")
             else:
                 out.write("  No actionable findings in inspected files, but scan coverage is incomplete.\n")
         if saved_path is not None:
@@ -916,6 +1007,9 @@ def render_scan_details(
                 f"[dim]\\[{sources}][/dim]"
             )
             console.print(f"      [dim]Component:[/dim] {f.component}")
+            console.print(f"      [dim]OWASP    :[/dim] {_rich_escape(_format_finding_owasp_line(f))}")
+            if atlas_line := _format_finding_atlas_line(f):
+                console.print(f"      [dim]ATLAS    :[/dim] {_rich_escape(atlas_line)}")
             console.print(f"      [dim]Reasoning:[/dim] {f.reasoning}")
             if f.trace:
                 console.print("      [dim]Trace:[/dim]")
@@ -956,6 +1050,9 @@ def render_scan_details(
                 f"(Cat: {f.category} · Surface: {f.mcp_surface}) [{sources}]\n"
             )
             out.write(f"      Component: {f.component}\n")
+            out.write(f"      OWASP    : {_format_finding_owasp_line(f)}\n")
+            if atlas_line := _format_finding_atlas_line(f):
+                out.write(f"      ATLAS    : {atlas_line}\n")
             out.write(f"      Reasoning: {f.reasoning}\n")
             if f.trace:
                 out.write("      Trace:\n")

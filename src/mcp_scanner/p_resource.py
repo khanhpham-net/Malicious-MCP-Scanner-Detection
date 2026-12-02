@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import time
+import warnings
 
 from .models import SourceSpan, TraceStep
 from .p_surface import SurfaceExtractionResult, SurfaceText
@@ -37,7 +38,9 @@ def _extract_resources(inventory, servers, *, metadata, deadline):
                 problem("P_RESOURCE_SOURCE_UNAVAILABLE", span)
             else:
                 try:
-                    tree = ast.parse(record.text.removeprefix("\ufeff"), filename=span.path)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", SyntaxWarning)
+                        tree = ast.parse(record.text.removeprefix("\ufeff"), filename=span.path)
                     for node in ast.walk(tree):
                         tick()
                         if isinstance(node, (ast.Call, ast.Attribute, ast.FunctionDef, ast.AsyncFunctionDef)):

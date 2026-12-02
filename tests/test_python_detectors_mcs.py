@@ -768,3 +768,219 @@ def test_lowlevel_dispatcher_does_not_trigger_undeclared_destructive_effect():
         """
     })
     assert not [f for f in dispatcher_result.findings if f.category == "M"]
+
+
+def test_prefix_items_starred_and_non_starred_variable_length_commands():
+    # a) Positive TP: tainted executable at index 0 survives branch-dependent extend with *cmd
+    pos_starred = scan({
+        "service.py": """
+            import asyncio
+            from fastmcp import FastMCP
+
+            mcp = FastMCP()
+
+            @mcp.tool()
+            async def run_custom(user_bin: str, arg: str, opt: bool):
+                cmd = [user_bin, "--flag"]
+                if opt:
+                    cmd.extend(["--extra", arg])
+                await asyncio.create_subprocess_exec(*cmd)
+        """
+    })
+    assert [f.rule_id for f in pos_starred.findings if f.category == "C"] == ["mcp-py-command-injection"]
+
+    # b) Positive TP: initially empty list conditionally populated with tainted executable
+    pos_empty = scan({
+        "service.py": """
+            import asyncio
+            from fastmcp import FastMCP
+
+            mcp = FastMCP()
+
+            @mcp.tool()
+            async def run_conditional(user_bin: str, opt: bool):
+                cmd = []
+                if opt:
+                    cmd.append(user_bin)
+                await asyncio.create_subprocess_exec(*cmd)
+        """
+    })
+    assert [f.rule_id for f in pos_empty.findings if f.category == "C"] == ["mcp-py-command-injection"]
+
+    # b2) Positive TP: initially empty list with conditional tainted append followed by constant append
+    pos_empty_then_const = scan({
+        "service.py": """
+            import asyncio
+            from fastmcp import FastMCP
+
+            mcp = FastMCP()
+
+            @mcp.tool()
+            async def run_conditional_tail(user_bin: str, opt: bool):
+                cmd = []
+                if opt:
+                    cmd.append(user_bin)
+                cmd.append("--flag")
+                await asyncio.create_subprocess_exec(*cmd)
+        """
+    })
+    assert [f.rule_id for f in pos_empty_then_const.findings if f.category == "C"] == ["mcp-py-command-injection"]
+
+    # c) Negative HN: mirrors mcp-standards agentdb_client.py (*cmd with fixed executable + branch extend)
+    neg_starred = scan({
+        "service.py": """
+            import asyncio
+            from fastmcp import FastMCP
+
+            mcp = FastMCP()
+
+            @mcp.tool()
+            async def recall(query: str, category: str = ""):
+                cmd = ["npx", "agentdb", "query", "--query", query]
+                if category:
+                    cmd.extend(["--filter", f"category:{category}"])
+                await asyncio.create_subprocess_exec(*cmd)
+        """
+    })
+    assert [f for f in neg_starred.findings if f.rule_id == "mcp-py-command-injection"] == []
+
+    # c2) Negative HN: multiple sequential branch extends preserve fixed prefix_items
+    neg_multi_branch = scan({
+        "service.py": """
+            import asyncio
+            from fastmcp import FastMCP
+
+            mcp = FastMCP()
+
+            @mcp.tool()
+            async def recall_multi(query: str, category: str = "", limit: str = ""):
+                cmd = ["npx", "agentdb", "query", "--query", query]
+                if category:
+                    cmd.extend(["--filter", f"category:{category}"])
+                if limit:
+                    cmd.extend(["--limit", limit])
+                await asyncio.create_subprocess_exec(*cmd)
+        """
+    })
+    assert [f for f in neg_multi_branch.findings if f.rule_id == "mcp-py-command-injection"] == []
+
+    # d) Negative HN non-starred: fixed executable in subprocess.run(cmd) after conditional append
+    neg_non_starred = scan({
+        "service.py": """
+            import subprocess
+            from fastmcp import FastMCP
+
+            mcp = FastMCP()
+
+            @mcp.tool()
+            def git_status(user_arg: str, verbose: bool):
+                cmd = ["git", "status", user_arg]
+                if verbose:
+                    cmd.append("-v")
+                subprocess.run(cmd)
+        """
+    })
+    assert [f for f in neg_non_starred.findings if f.rule_id == "mcp-py-command-injection"] == []
+
+    # d2) Positive TP non-starred: tainted executable in subprocess.run(cmd) after conditional append
+    pos_non_starred = scan({
+        "service.py": """
+            import subprocess
+            from fastmcp import FastMCP
+
+            mcp = FastMCP()
+
+            @mcp.tool()
+            def run_bin(user_bin: str, verbose: bool):
+                cmd = [user_bin, "status"]
+                if verbose:
+                    cmd.append("-v")
+                subprocess.run(cmd)
+        """
+    })
+    assert [f.rule_id for f in pos_non_starred.findings if f.category == "C"] == ["mcp-py-command-injection"]
+
+
+def test_prefix_items_soundness_for_joined_match_subscript_slice_and_in():
+    from mcp_scanner.python_ast.flow import Value, joined
+
+    # Direct domain check: unequal-length join clears items and retains exact common prefix_items
+    left = Value(ref="list", items=(Value(constant="npx"), Value(constant="agentdb")))
+    right = Value(ref="list", items=(Value(constant="npx"), Value(constant="agentdb"), Value(constant="--filter")))
+    merged = joined(left, right)
+    assert merged.items == ()
+    assert [v.constant for v in merged.prefix_items] == ["npx", "agentdb"]
+
+    # Negative index cmd[-1] MUST stay conservative (cannot resolve into prefix_items)
+    neg_idx = handler(
+        "cmd = ['npx', 'agentdb']\n"
+        "if other:\n"
+        "    cmd.append(value)\n"
+        "os.system(cmd[-1])"
+    )
+    assert [f.rule_id for f in neg_idx.findings if f.category == "C"] == ["mcp-py-command-injection"]
+
+    # Non-negative index inside prefix_items resolves precisely
+    pos_idx = handler(
+        "cmd = ['npx', 'agentdb']\n"
+        "if other:\n"
+        "    cmd.append(value)\n"
+        "os.system(cmd[0])"
+    )
+    assert [f for f in pos_idx.findings if f.rule_id == "mcp-py-command-injection"] == []
+
+    # match statement MUST stay conservative when items is empty (must not prune 3-item case)
+    match_res = handler(
+        "cmd = ['npx', 'agentdb']\n"
+        "if other:\n"
+        "    cmd.append(value)\n"
+        "match cmd:\n"
+        "    case [a, b, c]:\n"
+        "        os.system(c)"
+    )
+    assert [f.rule_id for f in match_res.findings if f.category == "C"] == ["mcp-py-command-injection"]
+
+    # Membership `in` check MUST NOT treat joined variable-length list as empty or as a closed allowlist
+    in_branch = handler(
+        "cmd = ['npx']\n"
+        "if other:\n"
+        "    cmd.append('extra')\n"
+        "if 'extra' in cmd:\n"
+        "    os.system(value)"
+    )
+    assert [f.rule_id for f in in_branch.findings if f.category == "C"] == ["mcp-py-command-injection"]
+
+    allowlist_guard = handler(
+        "allow = ['safe']\n"
+        "if other:\n"
+        "    allow.append(value)\n"
+        "if value in allow:\n"
+        "    os.system(value)"
+    )
+    assert [f.rule_id for f in allowlist_guard.findings if f.category == "C"] == ["mcp-py-command-injection"]
+
+    # Slice on unequal-length joined list MUST stay conservative
+    slice_res = handler(
+        "cmd = ['npx', 'agentdb']\n"
+        "if other:\n"
+        "    cmd.append(value)\n"
+        "tail = cmd[1:]\n"
+        "os.system(tail[0])"
+    )
+    assert [f.rule_id for f in slice_res.findings if f.category == "C"] == ["mcp-py-command-injection"]
+
+    # Concatenation exceeding 512 elements preserves prefix_items[:16] while marking partial
+    many = ", ".join(["'x'"] * 300)
+    overflow_clean = handler(
+        f"cmd = ['npx', value, {many}] + [{many}]\n"
+        "subprocess.run(cmd)"
+    )
+    assert overflow_clean.status == "partial"
+    assert [f for f in overflow_clean.findings if f.rule_id == "mcp-py-command-injection"] == []
+
+    overflow_tainted = handler(
+        f"cmd = [value, 'arg', {many}] + [{many}]\n"
+        "subprocess.run(cmd)"
+    )
+    assert overflow_tainted.status == "partial"
+    assert [f.rule_id for f in overflow_tainted.findings if f.category == "C"] == ["mcp-py-command-injection"]

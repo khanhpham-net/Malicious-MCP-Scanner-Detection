@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 import textwrap
 import time
+import warnings
 from typing import Any
 
 from .models import SourceSpan, TraceStep
@@ -93,7 +94,9 @@ class _LowlevelAstContext:
             if record.text is None:
                 continue
             try:
-                tree = ast.parse(record.text.removeprefix("\ufeff"), filename=record.rel_path)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", SyntaxWarning)
+                    tree = ast.parse(record.text.removeprefix("\ufeff"), filename=record.rel_path)
             except (SyntaxError, ValueError, RecursionError):
                 continue
             mod = Module(record.rel_path, module_name(record.rel_path), tree)

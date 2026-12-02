@@ -5,17 +5,33 @@ import subprocess
 import sys
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from dataclasses import replace
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import pytest
+
 from mcp_scanner import __version__
 from mcp_scanner.cli import mac_main, main
+from mcp_scanner.models import (
+    CoverageInfo,
+    ExecutiveSummary,
+    Finding,
+    InputProvenance,
+    MitreAtlasMapping,
+    OwaspMapping,
+    ScanReport,
+    ScannerIdentity,
+    TopFindingSummary,
+)
 from mcp_scanner.tui import (
     detect_batch_subtargets,
     discover_batch_targets,
     normalize_user_path,
+    render_scan_details,
+    render_scan_summary,
     run_batch_scan,
     run_interactive_session,
 )
@@ -370,3 +386,174 @@ class CliTests(unittest.TestCase):
             self.assertEqual(payload_legacy["artifact_type"], "batch_scan_report")
             self.assertEqual(payload_legacy["total_snapshots"], 0)
             self.assertEqual(payload_legacy["reason"], "no_snapshots_found")
+
+
+@pytest.fixture(params=[True, False], ids=["plain", "rich"])
+def plain_output(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> bool:
+    if request.param:
+        # --no-color still uses Rich if installed. Simulate a Core-only install.
+        monkeypatch.setitem(sys.modules, "rich.console", None)
+        monkeypatch.setitem(sys.modules, "rich.markup", None)
+    else:
+        pytest.importorskip("rich.console")
+    return request.param
+
+
+_P_ENABLED_SCOPE = "Scope: static M/C/S/P/exec/supply-chain inspected (runtime-only behavior not executed)."
+_P_DISABLED_SCOPE = (
+    "Scope: static M/C/S/exec/supply-chain only (prompt poisoning P disabled; runtime not evaluated)."
+)
+
+
+@pytest.mark.parametrize("p_enabled", [True, False], ids=["p-enabled", "p-disabled"])
+def test_clean_scan_summary_scope(plain_output: bool, p_enabled: bool) -> None:
+    output = StringIO()
+    with TemporaryDirectory() as tmp:
+        (Path(tmp) / "package.json").write_text('{"name": "clean"}\n', encoding="utf-8")
+        args = ["scan", tmp, "--no-semgrep", "--no-python-ast", "--no-sca"]
+        if plain_output:
+            args.append("--no-color")
+        if not p_enabled:
+            args.append("--no-p-detector")
+        with redirect_stdout(output):
+            assert mac_main(args) == 0
+
+    assert "No actionable security findings detected" in output.getvalue()
+    scope_lines = [line.strip() for line in output.getvalue().splitlines() if "Scope:" in line]
+    assert scope_lines == [_P_ENABLED_SCOPE if p_enabled else _P_DISABLED_SCOPE]
+
+
+def test_clean_scan_summary_scope_uses_coverage(plain_output: bool) -> None:
+    report = ScanReport(
+        input_provenance=InputProvenance("demo", "local_directory", "example", "sha256:demo"),
+        scan_status="complete",
+        policy_status="pass",
+        scanner=ScannerIdentity(engines=[{"name": "p_tool_result", "status": "skipped"}]),
+        coverage=CoverageInfo(surfaces={"p_tool_description": "scanned", "p_tool_result": "skipped"}),
+    )
+
+    output = StringIO()
+    render_scan_summary(report, stream=output, no_color=plain_output, show_banner=False)
+    assert _P_ENABLED_SCOPE in output.getvalue()
+
+
+@pytest.fixture
+def taxonomy_report() -> ScanReport:
+    finding = Finding(
+        finding_id="finding-1",
+        root_cause_group_id="root-1",
+        server_id="demo",
+        component="tool:example",
+        rule_id="example-rule",
+        rule_version="1",
+        detector="example-detector",
+        kind="vulnerability",
+        category="S",
+        severity="high",
+        evidence_strength="verified",
+        confidence=1.0,
+        mcp_surface="A5",
+        title="Example [bold] finding",
+        reasoning="Example finding rationale",
+        remediation="Review the example component",
+        owasp_mapping=OwaspMapping(
+            status="mapped",
+            primary_id="MCP05:2025",
+            primary_name="Command Injection & Execution",
+            secondary_ids=("MCP04:2025", "MCP01:2025"),
+            llm_top10_ids=("LLM01:2025", "LLM06:2025"),
+        ),
+        mitre_atlas_mapping=MitreAtlasMapping(
+            status="mapped",
+            predicate_rationale="Example mapping rationale",
+            primary_technique_id="AML.T0050",
+            primary_technique_name="Command and Scripting Interpreter",
+            tactic_ids=("AML.TA0005",),
+            secondary_technique_ids=("AML.T0010.005",),
+            cisco_aitech_ids=("AISubtech-9.1.1", "AISubtech-9.3.1"),
+        ),
+    )
+    return ScanReport(
+        input_provenance=InputProvenance("demo", "local_directory", "example", "sha256:demo"),
+        scan_status="complete",
+        policy_status="fail",
+        findings=[finding],
+        executive_summary=ExecutiveSummary(
+            owasp_counts={"MCP04:2025": 1, "MCP02:2025": 0, "MCP01:2025": 1, "MCP05:2025": 2},
+            atlas_counts={"AML.T0110.001": 1, "AML.T0086": 1, "AML.T0051.001": 0, "AML.T0050": 2},
+            top_5=[TopFindingSummary(
+                finding_id=finding.finding_id,
+                title=finding.title,
+                severity=finding.severity,
+                owasp_id=finding.owasp_mapping.primary_id,
+                impact_summary="Example [green] context",
+                location="[red]/server.py:8",
+                remediation=finding.remediation,
+            )],
+        ),
+    )
+
+
+def test_scan_renders_taxonomy_mappings(taxonomy_report: ScanReport, plain_output: bool) -> None:
+    summary = StringIO()
+    render_scan_summary(taxonomy_report, stream=summary, no_color=plain_output, show_banner=False)
+    lines = summary.getvalue().splitlines()
+    coverage_index = next(index for index, line in enumerate(lines) if line.startswith("  Coverage"))
+    assert lines[coverage_index + 1] == (
+        "  Taxonomy    OWASP: MCP05 (2), MCP01 (1), MCP04 (1)"
+        " · ATLAS: AML.T0050 (2), AML.T0086 (1), AML.T0110.001 (1)"
+    )
+    assert "[S] [MCP05:2025 | AML.T0050] Example [bold] finding" in summary.getvalue()
+    assert "[red]/server.py:8 (tool:example) · Example [green] context" in summary.getvalue()
+
+    details = StringIO()
+    render_scan_details(taxonomy_report, stream=details, no_color=plain_output)
+    assert (
+        "      Component: tool:example\n"
+        "      OWASP    : MCP05:2025 (Command Injection & Execution)"
+        " (+MCP04:2025, MCP01:2025) [LLM01:2025, LLM06:2025]\n"
+        "      ATLAS    : AML.T0050 (Command and Scripting Interpreter)"
+        " [AML.TA0005] (+AML.T0010.005) · Cisco: AISubtech-9.1.1, AISubtech-9.3.1\n"
+    ) in details.getvalue()
+
+
+def test_scan_renders_unmapped_taxonomy_statuses(taxonomy_report: ScanReport, plain_output: bool) -> None:
+    taxonomy_report.findings[0] = replace(
+        taxonomy_report.findings[0],
+        owasp_mapping=OwaspMapping(status="pending_review"),
+        mitre_atlas_mapping=MitreAtlasMapping(status="not_applicable", predicate_rationale="No technique"),
+    )
+    taxonomy_report.executive_summary.owasp_counts = {"MCP05:2025": 0}
+    taxonomy_report.executive_summary.atlas_counts = {"AML.T0050": 0}
+
+    summary = StringIO()
+    render_scan_summary(taxonomy_report, stream=summary, no_color=plain_output, show_banner=False)
+    assert "Taxonomy" not in summary.getvalue()
+    assert "[S] Example [bold] finding" in summary.getvalue()
+
+    details = StringIO()
+    render_scan_details(taxonomy_report, stream=details, no_color=plain_output)
+    assert "      OWASP    : pending_review\n      ATLAS    : not_applicable\n" in details.getvalue()
+    assert "Cisco:" not in details.getvalue()
+
+
+def test_scan_renders_legacy_v10_taxonomy(taxonomy_report: ScanReport, plain_output: bool) -> None:
+    payload = json.loads(taxonomy_report.to_json())
+    del payload["executive_summary"]["atlas_counts"]
+    del payload["findings"][0]["mitre_atlas_mapping"]
+    assert payload["contract_version"] == "1.0"
+    legacy_report = ScanReport.from_dict(payload)
+    assert legacy_report.executive_summary.atlas_counts is None
+    assert legacy_report.findings[0].mitre_atlas_mapping is None
+
+    summary = StringIO()
+    render_scan_summary(legacy_report, stream=summary, no_color=plain_output, show_banner=False)
+    assert "  Taxonomy    OWASP: MCP05 (2), MCP01 (1), MCP04 (1)\n" in summary.getvalue()
+    assert "[S] [MCP05:2025] Example [bold] finding" in summary.getvalue()
+    assert "ATLAS" not in summary.getvalue()
+
+    details = StringIO()
+    render_scan_details(legacy_report, stream=details, no_color=plain_output)
+    assert "OWASP    : MCP05:2025 (Command Injection & Execution)" in details.getvalue()
+    assert "ATLAS" not in details.getvalue()
+    assert "Cisco:" not in details.getvalue()

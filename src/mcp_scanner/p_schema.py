@@ -4,6 +4,7 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 import time
+import warnings
 
 from .models import SourceSpan, TraceStep
 from .p_static import StaticValueResolver, StaticText
@@ -55,7 +56,9 @@ class _SchemaExtractor:
             if record.text is None:
                 continue
             try:
-                tree = ast.parse(record.text.removeprefix("\ufeff"), filename=record.rel_path)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", SyntaxWarning)
+                    tree = ast.parse(record.text.removeprefix("\ufeff"), filename=record.rel_path)
             except (SyntaxError, ValueError, RecursionError):
                 # The discovery stage owns parse diagnostics for these files.
                 continue
@@ -184,7 +187,9 @@ class _SchemaExtractor:
             if isinstance(node.value, str):
                 # Forward references are parsed as syntax, never evaluated.
                 try:
-                    referenced = ast.parse(node.value, mode="eval").body
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", SyntaxWarning)
+                        referenced = ast.parse(node.value, mode="eval").body
                 except (SyntaxError, ValueError, RecursionError):
                     self.problem("P_SCHEMA_UNRESOLVED_TYPE", parsed.module, node)
                     return

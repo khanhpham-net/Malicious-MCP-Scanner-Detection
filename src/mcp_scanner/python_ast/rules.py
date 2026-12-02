@@ -159,7 +159,7 @@ def process(frame, node, name, args, kw):
     command = kw.get("args", kw.get("program", kw.get("cmd", args[0] if args else Value())))
     shell = name in SHELL or kw.get("shell", Value()).constant is True
     executable = kw.get("executable", Value())
-    first = command.items[0] if command.items else command
+    first = command.items[0] if command.items else (command.prefix_items[0] if command.prefix_items else command)
     controlling = combine(command if shell and not command.items else first, executable)
     posix_shell = executable.constant in {"/bin/sh", "/bin/bash", "/bin/dash"}
     shell_argv = plain_shell_argv(command, posix_shell=posix_shell) if shell and not command.items else ()

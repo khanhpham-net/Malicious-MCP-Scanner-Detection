@@ -9,6 +9,7 @@ from dataclasses import replace
 import ast
 import hashlib
 import time
+import warnings
 
 from .models import Finding, RedactedEvidence, TraceStep, make_root_cause_group_id, stable_sha256_id, redact_secrets
 from .p_behavior import summarize_handlers, specialize_handler
@@ -50,7 +51,9 @@ def _resource_names(inventory, summary):
     if record is None or record.text is None:
         return set()
     try:
-        tree = ast.parse(record.text.removeprefix("\ufeff"))
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(record.text.removeprefix("\ufeff"))
         for node in ast.walk(tree):
             if (isinstance(node, ast.Call) and node.lineno == span.start_line
                     and node.col_offset + 1 == span.start_col):

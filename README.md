@@ -19,14 +19,20 @@ python -m pip install -e ".[dev]"
 # Optional JS/TS P-surface parser (Python >= 3.11; pins tree-sitter==0.27.0,
 # tree-sitter-javascript==0.25.0, tree-sitter-typescript==0.23.2)
 python -m pip install ".[js]"
+
+# Optional Rich styling for the interactive `mac` TUI (core remains lightweight without rich)
+python -m pip install ".[tui]"
+
+# Combined JS/TS P parser + styled `mac` TUI (Python >= 3.11)
+python -m pip install ".[js,tui]"
 ```
 
 Install Semgrep CE separately for full scans. MAC was verified with Semgrep CE
-1.183.0. Put `semgrep` on PATH or pass `--semgrep PATH`. Install
-`rich` for the purple banner and styled terminal output:
+1.183.0. Put `semgrep` on PATH or pass `--semgrep PATH`. With `.[tui]`
+installed, `mac` renders the purple banner and color-coded terminal UI (falling
+back cleanly to plain text when `rich` is not installed):
 
 ```sh
-python -m pip install rich
 mac
 ```
 
@@ -51,17 +57,27 @@ Use `--no-color` for plain terminal output.
 
 - **Source inventory** enforces file-size, file-count, and time budgets, skips
   symlinks and junctions, and records unreadable files and coverage limits.
-- **Python AST analysis** discovers MCP tools, resources, and prompts. It
-  follows first-party calls and bounded recursive summaries to report
-  unexpected mutation, command execution, sensitive-data flow, and dynamic
-  code execution or obfuscation. It can trace subprocess effects into local
-  Python workers. Unresolved first-party dispatch can make the scan partial.
+- **Python AST analysis** discovers FastMCP and low-level `mcp.server.Server`
+  tools, resources, and prompts. It follows first-party calls and bounded
+  recursive summaries to report unexpected mutation, command execution,
+  sensitive-data flow, and dynamic code execution or obfuscation. It can trace
+  subprocess effects into local Python workers. Unresolved first-party dispatch
+  can make the scan partial.
 - **Semgrep CE** applies bundled [Python](rules/mcp-code.yaml) and
   [JavaScript/TypeScript](rules/mcp-js-ts.yaml) rules in one pass over staged
-  source. Fast mode (`--no-semgrep`) keeps the Python AST and manifest checks.
-- **Package manifests** are checked for risky npm lifecycle scripts and
-  related execution paths. Optional offline software composition analysis
-  (SCA) checks pinned dependencies against a local advisory snapshot.
+  source, with evasion-locked test-path demotion for unreferenced pattern-only
+  JS/TS test sinks. Fast mode (`--no-semgrep`) keeps the Python AST, P,
+  launcher config, and manifest checks.
+- **Package manifests & launcher configurations** are checked for risky npm
+  lifecycle scripts, `binding.gyp` expansions, remote dependencies, and risky
+  `mcp.json` / `claude_desktop_config.json` launcher commands. Optional offline
+  software composition analysis (SCA) checks pinned dependencies against a
+  local advisory snapshot.
+- **Stage 5 taxonomy mapping & Trust Score** deterministically maps deduplicated
+  findings across all 80 built-in rules to **OWASP MCP Top 10:2025** + **OWASP
+  LLM Top 10:2025**, **MITRE ATLAS `v2026.10`**, and the **Cisco AI Security
+  Framework** crosswalk ([taxonomy specification](docs/taxonomy-mapping.md)),
+  alongside a 0–100 review-priority Trust Score and Executive Summary Top 5.
 
 Coverage is static. Runtime tool metadata changes, remote content, and behavior
 outside the inspected code require separate evaluation. A coverage gap can
@@ -80,10 +96,16 @@ mcp-scanner scan ./collection --batch --output batch.json
 ```
 
 Single-snapshot JSON follows the [v1.0 report schema](docs/schema-v1.0.json)
-and includes coverage, redacted evidence, finding traces, a trust score, and
-review status. See the [report contract](docs/data-contract-v1.0.md) and
-[example reports](examples/schema-v1.0). Batch JSON contains a summary and
-per-snapshot verdicts, finding counts, categories, and rule IDs.
+and includes coverage, redacted evidence, finding traces, OWASP/MITRE ATLAS/Cisco
+mappings (`owasp_mapping`, optional `mitre_atlas_mapping`, `atlas_profile`,
+`atlas_counts`), a trust score, and review status. See the
+[report contract](docs/data-contract-v1.0.md),
+[taxonomy mapping specification](docs/taxonomy-mapping.md),
+[example reports](examples/schema-v1.0),
+[architecture & engine guide](docs/captone_defense/architecture-and-engine.md),
+and [Capstone defense demo runbook](docs/captone_defense/defense-demo-runbook.md).
+Batch JSON contains a summary and per-snapshot verdicts, finding counts,
+categories, and rule IDs.
 
 | Exit code | Meaning for unified scan |
 | --- | --- |

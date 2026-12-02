@@ -15,6 +15,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
+from . import __version__
+
 CONTRACT_VERSION = "1.0"
 ARTIFACT_TYPE_SCAN_REPORT = "scan_report"
 DEFAULT_OWASP_PROFILE = "OWASP-MCP-Top-10-2025-beta"
@@ -907,7 +909,7 @@ class ScannerIdentity:
     """Version & configuration fingerprint for reproducibility."""
 
     name: str = "mcp-scanner"
-    version: str = "0.5.0-dev"
+    version: str = __version__
     profile: str = "static-default"
     ruleset_sha256: str | None = None
     policy_version: str = DEFAULT_TRUST_POLICY_VERSION
@@ -937,7 +939,7 @@ class ScannerIdentity:
     def from_dict(cls, data: dict[str, Any]) -> ScannerIdentity:
         return cls(
             name=data.get("name", "mcp-scanner"),
-            version=data.get("version", "0.5.0-dev"),
+            version=data.get("version", __version__),
             profile=data.get("profile", "static-default"),
             ruleset_sha256=data.get("ruleset_sha256"),
             policy_version=data.get("policy_version", DEFAULT_TRUST_POLICY_VERSION),

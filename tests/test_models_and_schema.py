@@ -2,15 +2,20 @@ from __future__ import annotations
 
 import json
 import unittest
+import warnings
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
 
+from mcp_scanner import __version__
 from mcp_scanner.models import (
     CONTRACT_VERSION,
     Finding,
+    InputProvenance,
     OwaspMapping,
     RedactedEvidence,
     ScanReport,
+    ScannerIdentity,
     SourceSpan,
     TrustScore,
     compute_exit_code,
@@ -18,6 +23,7 @@ from mcp_scanner.models import (
     make_finding_id,
     redact_secrets,
 )
+from mcp_scanner.scanner import run_scan
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = REPO_ROOT / "docs" / "schema-v1.0.json"
@@ -236,3 +242,58 @@ class ModelsAndSchemaTests(unittest.TestCase):
     def test_owasp_mapping_requires_primary_when_mapped(self) -> None:
         with self.assertRaises(ValueError):
             OwaspMapping(status="mapped", primary_id=None)
+
+    def test_scanner_identity_defaults_to_package_version(self) -> None:
+        self.assertEqual(ScannerIdentity().version, __version__)
+        self.assertEqual(ScannerIdentity.from_dict({}).version, __version__)
+        provenance = InputProvenance(
+            server_id="srv:1",
+            input_kind="local_directory",
+            location="/tmp/demo",
+            snapshot_sha256="sha256:0000",
+        )
+        report = ScanReport(
+            input_provenance=provenance,
+            scan_status="complete",
+            policy_status="pass",
+            scanner=ScannerIdentity(),
+        )
+        self.assertEqual(report.scanner.version, __version__)
+        default_report = ScanReport(
+            input_provenance=provenance,
+            scan_status="complete",
+            policy_status="pass",
+        )
+        self.assertEqual(default_report.scanner.version, __version__)
+
+    def test_python_invalid_escape_sequence_emits_no_syntax_warning(self) -> None:
+        source = (
+            "from mcp.server.fastmcp import FastMCP\n"
+            "from pydantic import BaseModel, Field\n\n"
+            "mcp = FastMCP('escape-demo')\n"
+            'DESC = "Check path \\/"\n\n'
+            "class Params(BaseModel):\n"
+            '    expr: "str" = Field(description="Pattern \\/")\n\n'
+            "@mcp.tool(description=DESC)\n"
+            "def ping(params: Params) -> str:\n"
+            '    regex = "\\/"\n'
+            '    return f"ok:{regex}:{params.expr}"\n\n'
+            '@mcp.resource("memo://hello", description="Resource \\/")\n'
+            "def read_memo() -> str:\n"
+            '    return "memo body \\/"\n\n'
+            '@mcp.prompt(description="Prompt \\/")\n'
+            "def greet() -> str:\n"
+            '    return "hello \\/"\n'
+        )
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "server.py").write_text(source, encoding="utf-8")
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always", SyntaxWarning)
+                report = run_scan(root, enable_semgrep=False, enable_sca=False)
+        self.assertEqual(
+            [w for w in caught if issubclass(w.category, SyntaxWarning)],
+            [],
+        )
+        self.assertEqual(report.scan_status, "complete")
+        self.assertEqual(report.scanner.version, __version__)

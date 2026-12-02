@@ -27,6 +27,7 @@ class Value:
     super_after: str = ""
     choices: tuple[Value, ...] = ()
     items: tuple[Value, ...] = ()
+    prefix_items: tuple[Value, ...] = ()
     fields: dict[str, Value] = field(default_factory=dict)
 
     def mark(self, name: str, step: TraceStep) -> Value:
@@ -105,6 +106,12 @@ def joined(left: Value, right: Value) -> Value:
                 result.string_options = alternatives
     if left.items and len(left.items) == len(right.items):
         result.items = tuple(joined(a, b) for a, b in zip(left.items, right.items))
+    else:
+        left_p = left.items or left.prefix_items
+        right_p = right.items or right.prefix_items
+        if left_p and right_p:
+            common = min(len(left_p), len(right_p))
+            result.prefix_items = tuple(joined(a, b) for a, b in zip(left_p[:common], right_p[:common]))
     if left.fields or right.fields:
         result.fields = {k: joined(left.fields.get(k, Value()), right.fields.get(k, Value()))
                          for k in left.fields.keys() | right.fields.keys()}
