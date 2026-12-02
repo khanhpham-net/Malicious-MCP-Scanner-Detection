@@ -18,6 +18,7 @@ from typing import Any
 CONTRACT_VERSION = "1.0"
 ARTIFACT_TYPE_SCAN_REPORT = "scan_report"
 DEFAULT_OWASP_PROFILE = "OWASP-MCP-Top-10-2025-beta"
+DEFAULT_ATLAS_PROFILE = "MITRE-ATLAS-v2026.10"
 DEFAULT_TRUST_POLICY_VERSION = "trust-policy-v1.0"
 PROVISIONAL_SCORE_CAP = 60
 
@@ -314,6 +315,57 @@ class OwaspMapping:
         )
 
 
+@dataclass(frozen=True)
+class MitreAtlasMapping:
+    status: str
+    predicate_rationale: str
+    profile_version: str = DEFAULT_ATLAS_PROFILE
+    primary_technique_id: str | None = None
+    primary_technique_name: str | None = None
+    tactic_ids: tuple[str, ...] = ()
+    secondary_technique_ids: tuple[str, ...] = ()
+    cisco_aitech_ids: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        _validate_choice("MitreAtlasMapping.status", self.status, OWASP_MAPPING_STATUSES)
+        if not isinstance(self.profile_version, str) or not self.profile_version.strip():
+            raise ValueError("ATLAS profile version must be a nonempty string")
+        if not isinstance(self.predicate_rationale, str) or not self.predicate_rationale.strip():
+            raise ValueError("ATLAS mapping requires a rationale")
+        if self.status == "mapped":
+            if not all(isinstance(value, str) and value.strip()
+                       for value in (self.primary_technique_id, self.primary_technique_name)) or not self.tactic_ids:
+                raise ValueError("Mapped ATLAS finding requires a technique ID, name and tactic")
+        elif (self.primary_technique_id is not None or self.primary_technique_name is not None
+              or self.tactic_ids or self.secondary_technique_ids or self.cisco_aitech_ids):
+            raise ValueError("Unmapped ATLAS finding cannot contain technique, tactic or Cisco IDs")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "status": self.status,
+            "profile_version": self.profile_version,
+            "primary_technique_id": self.primary_technique_id,
+            "primary_technique_name": self.primary_technique_name,
+            "tactic_ids": list(self.tactic_ids),
+            "secondary_technique_ids": list(self.secondary_technique_ids),
+            "cisco_aitech_ids": list(self.cisco_aitech_ids),
+            "predicate_rationale": self.predicate_rationale,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> MitreAtlasMapping:
+        return cls(
+            status=data["status"],
+            predicate_rationale=data["predicate_rationale"],
+            profile_version=data["profile_version"],
+            primary_technique_id=data["primary_technique_id"],
+            primary_technique_name=data["primary_technique_name"],
+            tactic_ids=tuple(data["tactic_ids"]),
+            secondary_technique_ids=tuple(data["secondary_technique_ids"]),
+            cisco_aitech_ids=tuple(data["cisco_aitech_ids"]),
+        )
+
+
 def make_finding_id(
     server_id: str,
     rule_id: str,
@@ -378,6 +430,7 @@ class Finding:
     limitations: list[str] = field(default_factory=list)
     evidence_sources: list[str] = field(default_factory=list)
     review_status: str = "not_required"
+    mitre_atlas_mapping: MitreAtlasMapping | None = None
 
     def __post_init__(self) -> None:
         _validate_choice("Finding.kind", self.kind, FINDING_KINDS)
@@ -418,6 +471,8 @@ class Finding:
             "limitations": list(self.limitations),
             "evidence_sources": sorted(set(self.evidence_sources)),
             "review_status": self.review_status,
+            **({"mitre_atlas_mapping": self.mitre_atlas_mapping.to_dict()}
+               if self.mitre_atlas_mapping is not None else {}),
         }
 
     @classmethod
@@ -458,6 +513,8 @@ class Finding:
             limitations=list(data.get("limitations", [])),
             evidence_sources=list(data.get("evidence_sources", [])),
             review_status=data.get("review_status", "not_required"),
+            mitre_atlas_mapping=(MitreAtlasMapping.from_dict(data["mitre_atlas_mapping"])
+                                 if "mitre_atlas_mapping" in data else None),
         )
 
 
@@ -732,10 +789,15 @@ class ExecutiveSummary:
     )
     owasp_counts: dict[str, int] = field(default_factory=dict)
     top_5: list[TopFindingSummary] = field(default_factory=list)
+    atlas_counts: dict[str, int] | None = None
 
     def __post_init__(self) -> None:
         if len(self.top_5) > 5:
             raise ValueError("ExecutiveSummary.top_5 cannot contain more than 5 items")
+        if self.atlas_counts is not None and any(
+            type(count) is not int or count < 0 for count in self.atlas_counts.values()
+        ):
+            raise ValueError("ATLAS counts must be nonnegative integers")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -745,6 +807,8 @@ class ExecutiveSummary:
                 for sev in ("critical", "high", "medium", "low", "info")
             },
             "owasp_counts": dict(sorted(self.owasp_counts.items())),
+            **({"atlas_counts": dict(sorted(self.atlas_counts.items()))}
+               if self.atlas_counts is not None else {}),
             "top_5": [item.to_dict() for item in self.top_5],
         }
 
@@ -755,6 +819,7 @@ class ExecutiveSummary:
             severity_counts=dict(data.get("severity_counts", {})),
             owasp_counts=dict(data.get("owasp_counts", {})),
             top_5=[TopFindingSummary.from_dict(x) for x in data.get("top_5", [])],
+            atlas_counts=dict(data["atlas_counts"]) if "atlas_counts" in data else None,
         )
 
 
@@ -848,6 +913,13 @@ class ScannerIdentity:
     policy_version: str = DEFAULT_TRUST_POLICY_VERSION
     owasp_profile: str = DEFAULT_OWASP_PROFILE
     engines: list[dict[str, Any]] = field(default_factory=list)
+    atlas_profile: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.atlas_profile is not None and (
+            not isinstance(self.atlas_profile, str) or not self.atlas_profile.strip()
+        ):
+            raise ValueError("Scanner ATLAS profile must be a nonempty string")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -857,6 +929,7 @@ class ScannerIdentity:
             "ruleset_sha256": self.ruleset_sha256,
             "policy_version": self.policy_version,
             "owasp_profile": self.owasp_profile,
+            **({"atlas_profile": self.atlas_profile} if self.atlas_profile is not None else {}),
             "engines": list(self.engines),
         }
 
@@ -870,6 +943,7 @@ class ScannerIdentity:
             policy_version=data.get("policy_version", DEFAULT_TRUST_POLICY_VERSION),
             owasp_profile=data.get("owasp_profile", DEFAULT_OWASP_PROFILE),
             engines=list(data.get("engines", [])),
+            atlas_profile=data.get("atlas_profile"),
         )
 
 

@@ -51,6 +51,7 @@
         "ruleset_sha256": { "type": ["string", "null"] },
         "policy_version": { "type": "string", "minLength": 1 },
         "owasp_profile": { "type": "string", "minLength": 1 },
+        "atlas_profile": { "type": "string", "pattern": "\\S" },
         "engines": {
           "type": "array",
           "items": { "type": "object" }
@@ -278,6 +279,11 @@
           "type": "object",
           "additionalProperties": { "type": "integer", "minimum": 0 }
         },
+        "atlas_counts": {
+          "type": "object",
+          "propertyNames": { "pattern": "^AML\\.T[0-9]{4}(\\.[0-9]{3})?$" },
+          "additionalProperties": { "type": "integer", "minimum": 0 }
+        },
         "top_5": {
           "type": "array",
           "maxItems": 5,
@@ -420,6 +426,40 @@
         "predicate_rationale": { "type": "string" }
       }
     },
+    "mitre_atlas_mapping": {
+      "type": "object",
+      "required": [
+        "status", "profile_version", "primary_technique_id", "primary_technique_name",
+        "tactic_ids", "secondary_technique_ids", "cisco_aitech_ids", "predicate_rationale"
+      ],
+      "properties": {
+        "status": { "enum": ["mapped", "pending_review", "not_applicable"] },
+        "profile_version": { "type": "string", "pattern": "\\S" },
+        "primary_technique_id": { "type": ["string", "null"], "pattern": "^AML\\.T[0-9]{4}(\\.[0-9]{3})?$" },
+        "primary_technique_name": { "type": ["string", "null"], "pattern": "\\S" },
+        "tactic_ids": { "type": "array", "items": { "type": "string", "pattern": "^AML\\.TA[0-9]{4}$" } },
+        "secondary_technique_ids": { "type": "array", "items": { "type": "string", "pattern": "^AML\\.T[0-9]{4}(\\.[0-9]{3})?$" } },
+        "cisco_aitech_ids": { "type": "array", "items": { "type": "string", "pattern": "^(AITech|AISubtech)-[0-9]+(\\.[0-9]+)+$" } },
+        "predicate_rationale": { "type": "string", "pattern": "\\S" }
+      },
+      "if": { "properties": { "status": { "const": "mapped" } } },
+      "then": {
+        "properties": {
+          "primary_technique_id": { "type": "string" },
+          "primary_technique_name": { "type": "string" },
+          "tactic_ids": { "minItems": 1 }
+        }
+      },
+      "else": {
+        "properties": {
+          "primary_technique_id": { "type": "null" },
+          "primary_technique_name": { "type": "null" },
+          "tactic_ids": { "maxItems": 0 },
+          "secondary_technique_ids": { "maxItems": 0 },
+          "cisco_aitech_ids": { "maxItems": 0 }
+        }
+      }
+    },
     "finding": {
       "type": "object",
       "required": [
@@ -492,6 +532,7 @@
           "enum": ["A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "A9", "A10", "A11", "A12", "unknown"]
         },
         "owasp_mapping": { "$ref": "#/$defs/owasp_mapping" },
+        "mitre_atlas_mapping": { "$ref": "#/$defs/mitre_atlas_mapping" },
         "cwe_ids": {
           "type": "array",
           "items": { "type": "string" }

@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import math
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
 from . import __version__
 from .models import (
+    DEFAULT_ATLAS_PROFILE,
     PROVISIONAL_SCORE_CAP,
     AnalysisBoundary,
     CoverageInfo,
@@ -41,6 +43,7 @@ from .p_prompt import extract_python_prompt_metadata, extract_python_prompt_mess
 from .p_js import extract_js_surfaces
 from .p_tool_result import extract_python_tool_results
 from .p_relations import analyze_instruction_relations, RELATION_VERSION
+from .taxonomy_mapper import apply_taxonomy_mappings
 from .package_json_analyzer import PackageJsonAnalysisResult, analyze_package_json_files
 from .sca_adapter import ScaAnalysisResult, analyze_sca_offline
 from .semgrep_adapter import (
@@ -419,6 +422,12 @@ def _build_executive_summary(
         severity_counts=sev_counts,
         owasp_counts=owasp_counts,
         top_5=top_5,
+        atlas_counts=dict(Counter(
+            mapping.primary_technique_id
+            for finding in findings
+            if (mapping := finding.mitre_atlas_mapping) is not None
+            and mapping.status == "mapped" and mapping.primary_technique_id is not None
+        )),
     )
 
 
@@ -940,6 +949,8 @@ def run_scan(
 
     # Attach file-level install-time hook/binding.gyp provenance to findings confirmed by AST/Semgrep detectors
     _attach_install_script_provenance(findings, pkg_result.install_script_provenance)
+    frameworks = sorted(set(pkg_result.frameworks) | set(py_data["frameworks"]))
+    findings = apply_taxonomy_mappings(findings, frameworks=frameworks)
 
     partial_reasons: list[str] = []
     if p_budget_exceeded:
@@ -1097,7 +1108,6 @@ def run_scan(
         analysis_boundaries=analysis_boundaries,
     )
 
-    frameworks = sorted(set(pkg_result.frameworks) | set(py_data["frameworks"]))
     inv_status = (
         "partial"
         if (inventory.read_errors or inventory.timed_out or inventory.skipped_budget or uncovered_skipped)
@@ -1150,6 +1160,7 @@ def run_scan(
             name="mcp-scanner",
             version=__version__,
             profile=profile,
+            atlas_profile=DEFAULT_ATLAS_PROFILE,
             ruleset_sha256=sg_result.ruleset_sha256,
             engines=engines,
         ),
