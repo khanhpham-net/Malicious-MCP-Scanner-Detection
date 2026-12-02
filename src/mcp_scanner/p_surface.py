@@ -176,9 +176,10 @@ def extract_python_tool_descriptions(
                     env[name]=resolver.unknown("P_DYNAMIC_DESCRIPTION",module,statement)
         return resolver.value(module,node,env)
 
+    from .p_lowlevel import extract_lowlevel_tool_descriptions
     for server in discovered_servers:
         for registration in server.get("registrations", []):
-            if registration["kind"] != "tool":
+            if registration["kind"] != "tool" or registration.get("lowlevel_dispatcher"):
                 continue
             declaration = SourceSpan.from_dict(registration["declaration_span"])
             if deadline is not None and time.monotonic() >= deadline:
@@ -240,5 +241,6 @@ def extract_python_tool_descriptions(
                 declaration_span=declaration,
                 trace=[TraceStep("artifact", content_span, symbol="tool description")],
             ))
+        extract_lowlevel_tool_descriptions(inventory, server, result, deadline=deadline)
     return result
 

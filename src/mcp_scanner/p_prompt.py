@@ -21,6 +21,7 @@ _TEXT_CONTENT = "mcp.types.TextContent"
 
 class _PromptExtractor:
     def __init__(self, inventory, deadline):
+        self.inventory = inventory
         self.records = inventory.by_rel_path()
         self.deadline = deadline
         self.remaining = 100000
@@ -198,11 +199,14 @@ class _PromptExtractor:
         return [], None
 
     def run(self, servers, metadata):
+        from .p_lowlevel import extract_lowlevel_prompt_metadata
         try:
             for server in servers:
                 for reg in server.get("registrations", []):
                     self.tick()
                     if reg["kind"] != "prompt":
+                        continue
+                    if metadata and reg.get("lowlevel_dispatcher"):
                         continue
                     declaration = SourceSpan.from_dict(reg["declaration_span"])
                     handler_span = SourceSpan.from_dict(reg["handler_span"])
@@ -253,6 +257,8 @@ class _PromptExtractor:
                             trace=trace, field_path=field_path,
                             limitations=list(origin.limitations) if origin else [],
                         ))
+                if metadata:
+                    extract_lowlevel_prompt_metadata(self.inventory, server, self.result, deadline=self.deadline)
         except (TimeoutError, RecursionError):
             self.result.status = "partial"
             self.result.diagnostics.append({"code": "P_PROMPT_EXTRACTION_BUDGET"})

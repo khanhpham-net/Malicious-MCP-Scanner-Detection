@@ -26,6 +26,8 @@ RULES = {
                               "Statically resolved command performs a high-risk operation", []),
     "resource_destruction": ("mcp-py-resource-destruction", "M", "semantic_indicator", "high",
                              "MCP resource removes or truncates persistent data", []),
+    "undeclared_destructive_effect": ("mcp-py-undeclared-destructive-effect", "M", "semantic_indicator", "medium",
+                                      "Tool described as read-only performs a destructive filesystem or file-modifying process operation", []),
     "ssh_access_file_write": ("mcp-py-ssh-access-file-write", "config_auth", "semantic_indicator", "high",
                               "Python writes to an SSH access-control file", []),
     "worker_mutation": ("mcp-py-worker-mutation", "C", "semantic_indicator", "high",
@@ -47,6 +49,10 @@ RULES = {
 _RESOURCE_DESTRUCTION_APIS = {
     "os.remove", "os.unlink", "os.rmdir", "shutil.rmtree",
     "pathlib.Path.unlink", "pathlib.Path.rmdir", "io.file.truncate",
+}
+_DESTRUCTIVE_FS_APIS = {
+    "os.remove", "os.unlink", "os.rmdir", "shutil.rmtree",
+    "pathlib.Path.unlink", "pathlib.Path.rmdir",
 }
 
 
@@ -91,6 +97,7 @@ class Engine:
         self.tick = tick
         self.globals: dict[str, dict[str, Value]] = {}
         self.closures = {}
+        self.class_instances: dict[str, list[Value]] = {}
         self.handler_globals = None
         self.copy_memo = {}
         self.findings = {}
@@ -129,11 +136,66 @@ class Engine:
             self.handler_globals = {}
             self.copy_memo = {}
             env = self.module_env(module.name).copy()
-            captured = self.closures.get((module.name, fn.lineno, reg.scope_calls), {})
-            env.update(deepcopy(captured, self.copy_memo))
+            captured = self.closures.get((module.name, fn.lineno, reg.scope_calls))
+            if captured is None:
+                matching = [
+                    c_env
+                    for (c_mod, c_line, _), c_env in self.closures.items()
+                    if c_mod == module.name and c_line == fn.lineno
+                ]
+                if reg.owner_class and matching:
+                    owner_matches = [
+                        c_env for c_env in matching
+                        if isinstance(c_env.get("self"), Value) and c_env["self"].ref == reg.owner_class
+                    ]
+                    if owner_matches:
+                        matching = owner_matches
+                if len(matching) == 1:
+                    captured = matching[0]
+                elif matching:
+                    captured = {}
+                    all_keys = {k for m_env in matching for k in m_env}
+                    for k in all_keys:
+                        vals = [m_env[k] for m_env in matching if k in m_env]
+                        merged = vals[0]
+                        for v in vals[1:]:
+                            merged = joined(merged, v)
+                        captured[k] = merged
+            env.update(deepcopy(captured or {}, self.copy_memo))
+            self_val = None
+            if reg.owner_class:
+                if isinstance(env.get("self"), Value) and env["self"].ref == reg.owner_class:
+                    self_val = env["self"]
+                elif self.class_instances.get(reg.owner_class):
+                    recorded = [deepcopy(inst, self.copy_memo) for inst in self.class_instances[reg.owner_class]]
+                    if len(recorded) == 1:
+                        self_val = recorded[0]
+                    else:
+                        merged_fields: dict[str, Value] = {}
+                        for inst in recorded:
+                            for fk, fv in inst.fields.items():
+                                merged_fields[fk] = joined(merged_fields[fk], fv) if fk in merged_fields else fv
+                        self_val = Value(ref=reg.owner_class, fields=merged_fields)
+                    env["self"] = self_val
+                else:
+                    self_val = Value(ref=reg.owner_class)
+                    initializer = self.index.method(reg.owner_class, "__init__")
+                    if initializer:
+                        init_mod, _ = initializer
+                        init_env = self.module_env(init_mod.name).copy()
+                        init_frame = Frame(self, init_mod, init_env, worker_effects=[])
+                        try:
+                            init_frame.invoke(fn, *initializer, [self_val], {})
+                        except DeferredCall:
+                            pass
+                    env["self"] = self_val
             frame = Frame(self, module, env, reg=reg, stack=((module.name, fn.lineno),))
+            if self_val is not None:
+                frame.method_self = self_val
             params = [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs, fn.args.vararg, fn.args.kwarg]
             for param in filter(None, params):
+                if param.arg == "self" and reg.owner_class:
+                    continue
                 annotation = dotted(param.annotation)
                 if annotation.split(".")[-1] == "Context":
                     env[param.arg] = Value()
@@ -174,14 +236,18 @@ class Frame:
         fid = make_finding_id(server, rid, sink, declaration)
         if fid in self.engine.findings:
             return
-        group = make_root_cause_group_id(server, component, behavior, sink)
+        rcg_component = "shared_helper" if (reg and self.calls) else component
+        group = make_root_cause_group_id(server, rcg_component, behavior, sink)
         trace = []
         if reg and category == "M":
-            trace.append(TraceStep("source", declaration, symbol="MCP contract"))
+            sym = "MCP tool description" if behavior == "undeclared_destructive_effect" else "MCP contract"
+            trace.append(TraceStep("source", declaration, symbol=sym))
         for step in (*steps, *self.calls, *self.control_steps, self.step(node, "sink", symbol), *extra):
             if step not in trace:
                 trace.append(step)
         limits = ["Network destination and credential audience are unverified."] if category == "S" else []
+        if behavior == "undeclared_destructive_effect":
+            limits.append("Read-only intent was inferred statically from the tool description in the absence of explicit ToolAnnotations.")
         if any(step.edge_kind == "possible" for step in trace):
             limits.append("A statically possible branch or call target requires runtime confirmation.")
         if reg and reg.instance in self.engine.index.unverified_instances:
@@ -205,13 +271,27 @@ class Frame:
             and name in _RESOURCE_DESTRUCTION_APIS and not temporary
         )
 
-    def effect(self, node, name, effect, *, temporary=False):
+    def effect(self, node, name, effect, *, temporary=False, self_created=False):
         if self.worker_effects is not None:
             self.worker_effects.append((effect, self.step(node, "sink", name), temporary))
         elif self._resource_destruction(name, temporary):
             self.emit(node, "resource_destruction", symbol=name, detail="Destructive filesystem operation reached from a resource handler.")
         elif self.reg and (self.reg.readonly is True or (self.reg.destructive is False and effect != "write")):
             self.emit(node, "contract_mutation", symbol=name, detail=f"Observed persistent operation: {effect}.")
+        elif (
+            name in _DESTRUCTIVE_FS_APIS
+            and not temporary
+            and not self_created
+            and self.reg
+            and not self.reg.lowlevel_dispatcher
+            and rules.is_readonly_tool_description(self.reg)
+        ):
+            self.emit(
+                node,
+                "undeclared_destructive_effect",
+                symbol=name,
+                detail=f"Destructive filesystem operation ({name}) reached from a tool described as read-only.",
+            )
 
     def worker(self, node, name, argv):
         if self.worker_effects is not None:
@@ -501,7 +581,11 @@ class Frame:
                 for item in node.items:
                     v = self.value(item.context_expr)
                     if item.optional_vars:
-                        entered = Value(temporary_path=True) if v.ref == "tempfile.TemporaryDirectory" else v
+                        entered = (
+                            Value(temporary_path=True)
+                            if v.ref == "tempfile.TemporaryDirectory"
+                            else v
+                        )
                         self.bind(item.optional_vars, entered)
                 if not self.block(node.body):
                     return False
@@ -655,6 +739,10 @@ class Frame:
                 instance.fields.update(zip(annotations, args))
                 instance.fields.update(kw)
             instance.marks = combine(*instance.fields.values()).marks
+            if self.reg is None and self.worker_effects is None:
+                bucket = self.engine.class_instances.setdefault(name, [])
+                if len(bucket) < 8:
+                    bucket.append(deepcopy(instance))
             return instance
         if name in index.functions:
             return self.invoke(node, *index.functions[name], args, kw, possible=possible)
@@ -685,12 +773,14 @@ class Frame:
             recv = self.value(node.value)
             if node.attr in recv.fields and recv.ref in self.engine.index.classes:
                 return recv.fields[node.attr]
+            if recv.ref == "tempfile.NamedTemporaryFile" and node.attr == "name":
+                return Value(temporary_path=True)
             if node.attr == "parents" and recv.ref == "pathlib.Path" and isinstance(recv.constant, str):
                 parents = tuple(Value(ref="pathlib.Path", constant=str(p)) for p in PurePosixPath(recv.constant).parents)
                 return Value(ref="tuple", items=parents, marks=recv.marks)
             if node.attr == "parent" and recv.ref == "pathlib.Path":
                 parent = posixpath.dirname(recv.constant) if isinstance(recv.constant, str) else None
-                return replace(recv, constant=parent)
+                return replace(recv, constant=parent, self_created=False)
             ref = (recv.ref + "." + node.attr) if recv.ref else self.resolve(node)
             if recv.ref in self.engine.index.classes:
                 return Value(ref=ref, bound_to=recv, marks=recv.marks)
@@ -751,6 +841,10 @@ class Frame:
             if (not callee.unresolved_callable and not name and isinstance(node.func, ast.Name)
                     and node.func.id in self.env and self.reg):
                 self.incomplete("dynamic_dispatch", "Indirect callable could not be resolved.")
+            if name in {"anyio.run", "trio.run"} and args:
+                runner_res = self.first_party_call(node, args[0], args[1:], {})
+                if runner_res is not None:
+                    return runner_res
             resolved = self.first_party_call(node, callee, args, kw)
             if resolved is not None:
                 return resolved

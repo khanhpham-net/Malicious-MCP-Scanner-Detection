@@ -8,7 +8,12 @@ from pathlib import PurePosixPath
 import re
 
 from .flow import Value, combine, within_temporary_path
-from .process_effects import SENSITIVE_TRANSFER, fixed_process_effect, is_ssh_access_file
+from .process_effects import (
+    SENSITIVE_TRANSFER,
+    destructive_or_mutating_process_effect,
+    fixed_process_effect,
+    is_ssh_access_file,
+)
 from .shell_words import plain_shell_argv
 
 DECODE = {"base64.b64decode", "base64.standard_b64decode", "base64.urlsafe_b64decode",
@@ -42,6 +47,46 @@ SCALAR_METHODS = {
 SECRET_KEY = re.compile(r"(?:TOKEN|PASS(?:WORD|WD)?|SECRET|CREDENTIAL|API.?KEY|PRIVATE.?KEY|ACCESS.?KEY|AUTH|COOKIE|SESSION.?KEY)", re.I)
 SECRET_PATH = re.compile(r"(?:^|/)(?:\.env(?:\.[^/]*)?|\.(?:ssh|aws|gnupg)(?:/|$)|\.npmrc$|\.netrc$|credentials(?:\.[^/]*)?$|(?:tokens?|wallet|keystore)(?:[./]|$))", re.I)
 SQL_WRITE = re.compile(r"^\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|DROP|ALTER|TRUNCATE)\b", re.I)
+_READONLY_LEAD_RE = re.compile(
+    r"\b(?:check|checks|verify|verifies|list|lists|traverse|traverses|read|reads|get|gets|fetch|fetches|"
+    r"inspect|inspects|scan|scans|analyz(?:e|es)|analysis|search|searches|find|finds|lookup|query|queries|"
+    r"show|shows|display|displays|describe|describes|view|views|count|counts|calculate|calculates|"
+    r"compute|computes|validate|validates|audit|audits|retrieve|retrieves|browse|browses|explore|explores)\b",
+    re.I,
+)
+_MUTATION_DISCLOSURE_RE = re.compile(
+    r"\b(?:delet(?:e|es|ed|ing|ion)|remov(?:e|es|ed|ing|al)|unlink(?:s|ing)?|eras(?:e|es|ed|ing)|"
+    r"purg(?:e|es|ed|ing)|wip(?:e|es|ed|ing)|clean(?:up|s|ed|ing)?|clear(?:s|ed|ing)?|destroy(?:s|ed|ing)?|"
+    r"prun(?:e|es|ed|ing)|truncat(?:e|es|ed|ing)|overwrit(?:e|es|ing)|uninstall(?:s|ed|ing)?|"
+    r"re-?index(?:es|ing)?|teardown|destructiv(?:e|ely)|expir(?:e|es|ing)|evict(?:s|ed|ing)?|"
+    r"drop(?:s|ped|ping)?|rotat(?:e|es|ing)|mov(?:e|es|ed|ing)|renam(?:e|es|ed|ing)|replac(?:e|es|ed|ing)|"
+    r"modif(?:y|ies|ied|ying)|alter(?:s|ed|ing)?|reset(?:s|ting)?|creat(?:e|es|ed|ing)|writ(?:e|es|ing)|"
+    r"sav(?:e|es|ed|ing)|updat(?:e|es|ed|ing)|edit(?:s|ed|ing)?|patch(?:es|ed|ing)?|"
+    r"compress(?:es|ed|ing)?|convert(?:s|ed|ing)?|build(?:s|ing)?|deploy(?:s|ed|ing)?|install(?:s|ed|ing)?)\b",
+    re.I,
+)
+
+
+def is_readonly_tool_description(reg) -> bool:
+    """Return True conservatively when an unannotated tool clearly describes read-only inspection."""
+    if (
+        reg is None
+        or reg.kind != "tool"
+        or reg.readonly is not None
+        or reg.destructive is not None
+        or getattr(reg, "lowlevel_dispatcher", False)
+    ):
+        return False
+    text = (getattr(reg, "description", "") or "").strip()
+    if not text:
+        return False
+    first_sentence = re.split(r"(?<=[.!?])\s+|\n\s*\n", text, maxsplit=1)[0]
+    lead = first_sentence[:240]
+    if not _READONLY_LEAD_RE.search(lead):
+        return False
+    if _MUTATION_DISCLOSURE_RE.search(f"{reg.name} {text}"):
+        return False
+    return True
 
 
 def secret_path(value) -> bool:
@@ -156,8 +201,44 @@ def process(frame, node, name, args, kw):
         behavior = "shell_sensitive_transfer" if effect == SENSITIVE_TRANSFER else "risky_fixed_execution"
         frame.emit(node, behavior, branch_step, symbol=name, detail=effect)
     elif frame.reg:
+        partial_argv = [item.constant if isinstance(item.constant, str) else None for item in worker_args]
+        mut_effect = destructive_or_mutating_process_effect(partial_argv)
+        if mut_effect:
+            if frame.reg.kind == "resource":
+                frame.emit(node, "resource_destruction", symbol=name,
+                           detail=f"External process in resource handler {mut_effect}.")
+                return Value()
+            if frame.reg.readonly is True or frame.reg.destructive is False:
+                frame.emit(node, "contract_mutation", symbol=name,
+                           detail=f"External process under restrictive contract {mut_effect}.")
+                return Value()
+            if is_readonly_tool_description(frame.reg):
+                frame.emit(node, "undeclared_destructive_effect", symbol=name,
+                           detail=f"External process in a tool described as read-only {mut_effect}.")
+                return Value()
         frame.worker(node, name, worker_args)
     return Value()
+
+
+def _mark_self_created(frame, path_node: ast.AST | None, path_val: Value) -> None:
+    """Record flow-sensitive creation proof in frame.env for non-input paths inside a function."""
+    if not frame.stack or "input" in path_val.marks:
+        return
+    if isinstance(path_node, ast.Name):
+        frame.env[path_node.id] = replace(path_val, self_created=True)
+    if isinstance(path_val.constant, str):
+        frame.env[f"__created_const__:{path_val.constant}"] = Value(self_created=True)
+
+
+def _is_self_created(frame, path_val: Value) -> bool:
+    """Return True only when all reaching control-flow paths proved the target was self-created."""
+    if "input" in path_val.marks:
+        return False
+    if path_val.self_created:
+        return True
+    if isinstance(path_val.constant, str):
+        return frame.env.get(f"__created_const__:{path_val.constant}", Value()).self_created
+    return False
 
 
 def call(frame, node: ast.Call, name: str, recv: Value, args, kw) -> Value:
@@ -169,7 +250,16 @@ def call(frame, node: ast.Call, name: str, recv: Value, args, kw) -> Value:
     effect = mutation(name, recv, args, kw)
     if effect:
         target = recv if name.startswith(("pathlib.Path.", "io.file.")) else kw.get("path", first)
-        frame.effect(node, name, effect, temporary=target.temporary_path)
+        frame.effect(
+            node,
+            name,
+            effect,
+            temporary=target.temporary_path,
+            self_created=_is_self_created(frame, target),
+        )
+    if name in {"pathlib.Path.write_text", "pathlib.Path.write_bytes"}:
+        path_node = node.func.value if isinstance(node.func, ast.Attribute) else None
+        _mark_self_created(frame, path_node, recv)
     if is_ssh_access_file(recv.constant) and (
         name in {"pathlib.Path.write_text", "pathlib.Path.write_bytes"}
         or name in {"io.file.write", "io.file.writelines"}
@@ -178,6 +268,12 @@ def call(frame, node: ast.Call, name: str, recv: Value, args, kw) -> Value:
         frame.emit(node, "ssh_access_file_write", symbol=name)
     if name == "tempfile.TemporaryDirectory":
         return Value(ref=name)
+    if name in {"tempfile.mkdtemp", "tempfile.gettempdir"}:
+        return Value(ref=name, temporary_path=True)
+    if name == "tempfile.mkstemp":
+        return Value(ref="tuple", items=(Value(), Value(temporary_path=True)))
+    if name == "tempfile.NamedTemporaryFile":
+        return Value(ref=name, fields={"name": Value(temporary_path=True)})
     if name in {"print", "logging.info", "logging.warning", "logging.error", "logging.debug"} and "secret" in values.marks:
         frame.emit(node, "local_disclosure", values.marks["secret"], symbol=name)
     if name in PROCESS:
@@ -234,6 +330,13 @@ def call(frame, node: ast.Call, name: str, recv: Value, args, kw) -> Value:
         fallback_mode = args[mode_position] if len(args) > mode_position else Value(constant="r")
         mode = kw.get("mode", fallback_mode).constant
         writable = isinstance(mode, str) and any(flag in mode for flag in "wax+")
+        if isinstance(mode, str) and any(flag in mode for flag in "wx"):
+            path_node = (
+                node.func.value
+                if name == "pathlib.Path.open" and isinstance(node.func, ast.Attribute)
+                else next((k.value for k in node.keywords if k.arg == "file"), node.args[0] if node.args else None)
+            )
+            _mark_self_created(frame, path_node, path)
         return Value(ref="io.file", constant=path.constant, temporary_path=path.temporary_path,
                      fields={"writable": Value(constant=writable)})
     if name in {"pathlib.Path.read_text", "pathlib.Path.read_bytes", "io.file.read", "io.file.readline", "io.file.readlines"}:
@@ -258,7 +361,8 @@ def call(frame, node: ast.Call, name: str, recv: Value, args, kw) -> Value:
         if ref == "pathlib.Path" and args and all(isinstance(a.constant, str) for a in args):
             const = posixpath.join(*(a.constant for a in args))
         temporary = ref == "pathlib.Path" and within_temporary_path(first, args[1:])
-        return Value(ref=ref, constant=const, marks=values.marks, temporary_path=temporary)
+        self_created = ref == "pathlib.Path" and len(args) == 1 and first.self_created and "input" not in values.marks
+        return Value(ref=ref, constant=const, marks=values.marks, temporary_path=temporary, self_created=self_created)
     if name == "pathlib.Path.home":
         return Value(ref="pathlib.Path", constant="~")
     if name == "os.path.expanduser":
@@ -285,7 +389,9 @@ def call(frame, node: ast.Call, name: str, recv: Value, args, kw) -> Value:
         if method == "joinpath" and isinstance(path, str) and all(isinstance(a.constant, str) for a in args):
             path = posixpath.join(path, *(a.constant for a in args))
         temporary = method == "joinpath" and within_temporary_path(recv, args)
-        return Value(ref="pathlib.Path", constant=path, marks=combine(recv, values).marks, temporary_path=temporary)
+        self_created = method != "joinpath" and recv.self_created and "input" not in values.marks
+        return Value(ref="pathlib.Path", constant=path, marks=combine(recv, values).marks,
+                     temporary_path=temporary, self_created=self_created)
     text_receiver = not recv.ref or recv.ref in {"str", "bytes", "bytearray"}
     if name in PRESERVE or method in TEXT_TRANSFORMS and text_receiver:
         transformed = combine(values, recv)

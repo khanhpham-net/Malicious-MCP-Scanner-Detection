@@ -8,6 +8,8 @@ server deadline (50s analysis cutoff inside a 60s hard cap).
 from __future__ import annotations
 
 import math
+import posixpath
+import re
 import time
 from collections import Counter
 from collections.abc import Callable, Sequence
@@ -44,6 +46,7 @@ from .p_js import extract_js_surfaces
 from .p_tool_result import extract_python_tool_results
 from .p_relations import analyze_instruction_relations, RELATION_VERSION
 from .taxonomy_mapper import apply_taxonomy_mappings
+from .mcp_config_analyzer import McpConfigAnalysisResult, analyze_mcp_config_files
 from .package_json_analyzer import PackageJsonAnalysisResult, analyze_package_json_files
 from .sca_adapter import ScaAnalysisResult, analyze_sca_offline
 from .semgrep_adapter import (
@@ -56,6 +59,7 @@ from .source_inventory import (
     DEFAULT_MAX_FILES,
     SourceInventory,
     collect_source_inventory,
+    is_mcp_config_filename,
 )
 
 DEFAULT_BUDGET_CUTOFF_SECONDS = 50.0
@@ -103,6 +107,19 @@ _UNCONDITIONALLY_UNCOVERED_SKIP_REASONS: frozenset[str] = frozenset(
 _PROFILE_UNCOVERED_SKIP_REASONS: frozenset[str] = frozenset(
     {"file_too_large", "minified_file", "binary_file"}
 )
+_TEST_OR_SPEC_PATH_RE = re.compile(
+    r"(?i)(?:^|/)(?:__tests__|tests?|spec|e2e)/|\.(?:spec|test)\.[cm]?[jt]sx?$"
+)
+_PATTERN_ONLY_TEST_DEMOTABLE_RULES: frozenset[str] = frozenset({
+    "mcp-js-child-process-exec",
+    "mcp-js-dynamic-code-exec",
+})
+_TEST_SINK_DEMOTION_LIMITATION = (
+    "Matched pattern-only sink inside a test/spec file with no observed MCP handler or install-hook reachability."
+)
+_JS_RELATIVE_IMPORT_RE = re.compile(
+    r"""(?:import|export)\s+(?:[^'"]*?\s+from\s+)?['"](\.[^'"]+)['"]|\b(?:require|import)\s*\(\s*['"](\.[^'"]+)['"]\s*\)"""
+)
 
 
 def _is_valid_positive_finite(value: Any) -> bool:
@@ -123,7 +140,7 @@ def _is_profile_source_path(rel_path: str) -> bool:
         return True
     if name.startswith("requirements") and name.endswith(".txt"):
         return True
-    if name.endswith("mcp.json"):
+    if is_mcp_config_filename(name):
         return True
     return False
 
@@ -204,25 +221,28 @@ def _prefer_finding(a: Finding, b: Finding) -> tuple[Finding, Finding]:
     return a, b
 
 
-def _attach_install_script_provenance(
+def _attach_file_provenance(
     findings: list[Finding],
-    install_script_provenance: dict[str, list[dict[str, Any]]],
+    provenance_map: dict[str, list[dict[str, Any]]],
+    *,
+    source_detector: str,
+    note: str,
 ) -> None:
-    """Attach file-level manifest install provenance to confirmed sink findings safely."""
-    if not install_script_provenance:
+    """Attach file-level manifest provenance to confirmed sink findings safely."""
+    if not provenance_map:
         return
     for finding in findings:
         if (
             finding.kind == "capability_info"
-            or finding.detector == "package_json_analyzer"
+            or finding.detector == source_detector
             or finding.sink_span is None
         ):
             continue
-        prov_entries = install_script_provenance.get(finding.sink_span.path)
+        prov_entries = provenance_map.get(finding.sink_span.path)
         if not prov_entries:
             continue
-        if "package_json_analyzer" not in finding.evidence_sources:
-            finding.evidence_sources.append("package_json_analyzer")
+        if source_detector not in finding.evidence_sources:
+            finding.evidence_sources.append(source_detector)
         existing_symbols = {step.symbol for step in finding.trace}
         prepended: list[TraceStep] = []
         for prov in prov_entries:
@@ -234,7 +254,7 @@ def _attach_install_script_provenance(
                         span=prov["span"],
                         symbol=sym,
                         edge_kind="possible",
-                        note="Package manifest install hook references this script file (file-level provenance; install-time reachability to this sink is unverified).",
+                        note=note,
                     )
                 )
                 existing_symbols.add(sym)
@@ -242,22 +262,136 @@ def _attach_install_script_provenance(
             finding.trace = prepended + list(finding.trace)
 
 
+def _attach_install_script_provenance(
+    findings: list[Finding],
+    install_script_provenance: dict[str, list[dict[str, Any]]],
+) -> None:
+    """Attach file-level manifest install provenance to confirmed sink findings safely."""
+    _attach_file_provenance(
+        findings,
+        install_script_provenance,
+        source_detector="package_json_analyzer",
+        note="Package manifest install hook references this script file (file-level provenance; install-time reachability to this sink is unverified).",
+    )
+
+
+def _attach_launcher_provenance(
+    findings: list[Finding],
+    launcher_provenance: dict[str, list[dict[str, Any]]],
+) -> None:
+    """Attach file-level MCP launcher target provenance to confirmed sink findings safely."""
+    _attach_file_provenance(
+        findings,
+        launcher_provenance,
+        source_detector="mcp_config_analyzer",
+        note="MCP launcher configuration references this script file (file-level provenance; runtime reachability to this sink is unverified).",
+    )
+
+
+def _find_runtime_imported_test_paths(inventory: SourceInventory) -> set[str]:
+    """Return test/spec paths statically imported via relative specifiers from non-test JS/TS files."""
+    files_by_rel = inventory.by_rel_path()
+    protected: set[str] = set()
+    js_exts = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx")
+    for record in inventory.js_ts_files():
+        if record.text is None:
+            continue
+        rec_norm = record.rel_path.replace("\\", "/")
+        if _TEST_OR_SPEC_PATH_RE.search(rec_norm):
+            continue
+        base_dir = posixpath.dirname(rec_norm)
+        for match in _JS_RELATIVE_IMPORT_RE.finditer(record.text):
+            spec = match.group(1) or match.group(2)
+            if not spec:
+                continue
+            spec_clean = spec.split("?", 1)[0].split("#", 1)[0]
+            joined = posixpath.normpath(
+                posixpath.join(base_dir, spec_clean) if base_dir else spec_clean
+            )
+            if joined == ".." or joined.startswith("../"):
+                continue
+            candidates = [joined]
+            if "." not in posixpath.basename(joined):
+                candidates.extend(f"{joined}{ext}" for ext in js_exts)
+                candidates.extend(f"{joined}/index{ext}" for ext in js_exts)
+            elif joined.endswith((".js", ".mjs", ".cjs")):
+                stem = joined.rsplit(".", 1)[0]
+                candidates.extend([f"{stem}.ts", f"{stem}.mts", f"{stem}.cts", f"{stem}.tsx"])
+            for cand in candidates:
+                target_rec = files_by_rel.get(cand)
+                if target_rec is not None and target_rec.text is not None:
+                    if _TEST_OR_SPEC_PATH_RE.search(cand.replace("\\", "/")):
+                        protected.add(cand)
+                    break
+    return protected
+
+
+def _demote_unreferenced_test_sink_findings(
+    findings: list[Finding],
+    *,
+    protected_paths: set[str] | None = None,
+    allow_demotion: bool = True,
+) -> None:
+    """Demote unreferenced pattern-only JS/TS sink matches inside test/spec files."""
+    if not allow_demotion:
+        return
+    protected = {p.replace("\\", "/") for p in (protected_paths or ())}
+    for finding in findings:
+        if finding.detector != "semgrep_ce":
+            continue
+        if finding.rule_id not in _PATTERN_ONLY_TEST_DEMOTABLE_RULES:
+            continue
+        if finding.sink_span is None:
+            continue
+        norm_path = finding.sink_span.path.replace("\\", "/")
+        if not _TEST_OR_SPEC_PATH_RE.search(norm_path):
+            continue
+        if norm_path in protected:
+            continue
+        if (
+            "package_json_analyzer" in finding.evidence_sources
+            or "mcp_config_analyzer" in finding.evidence_sources
+        ):
+            continue
+        if finding.component != "unknown":
+            continue
+        finding.severity = "low"
+        finding.evidence_strength = "heuristic_only"
+        finding.confidence = 0.45
+        finding.review_status = "not_required"
+        if _TEST_SINK_DEMOTION_LIMITATION not in finding.limitations:
+            finding.limitations.append(_TEST_SINK_DEMOTION_LIMITATION)
+
+
 def deduplicate_findings(
     findings: list[Finding],
     *,
     semgrep_behavior_classes: dict[str, str] | None = None,
 ) -> list[Finding]:
-    """Deduplicate findings by root_cause_group_id with strict unambiguous AST/Semgrep fallback."""
-    by_rcg: dict[str, Finding] = {}
+    """Deduplicate findings by (root_cause_group_id, component) with strict unambiguous AST/Semgrep fallback."""
+    by_key: dict[tuple[str, str], Finding] = {}
     for item in findings:
-        existing = by_rcg.get(item.root_cause_group_id)
+        key = (item.root_cause_group_id, item.component)
+        existing = by_key.get(key)
         if existing is None:
-            by_rcg[item.root_cause_group_id] = item
+            by_key[key] = item
         else:
             winner, loser = _prefer_finding(existing, item)
-            by_rcg[item.root_cause_group_id] = _merge_two_findings(winner, loser)
+            by_key[key] = _merge_two_findings(winner, loser)
 
-    deduped = list(by_rcg.values())
+    known_by_rcg: dict[str, list[Finding]] = {}
+    for item in by_key.values():
+        if item.component != "unknown":
+            known_by_rcg.setdefault(item.root_cause_group_id, []).append(item)
+
+    deduped: list[Finding] = []
+    for item in by_key.values():
+        if item.component == "unknown":
+            matches = known_by_rcg.get(item.root_cause_group_id, [])
+            if len(matches) == 1:
+                _merge_two_findings(matches[0], item)
+                continue
+        deduped.append(item)
     if not semgrep_behavior_classes:
         return sorted(deduped, key=lambda f: f.finding_id)
 
@@ -379,24 +513,40 @@ def _build_executive_summary(
         ),
     )
 
+    group_components: dict[str, set[str]] = {}
+    for f in actionable:
+        group_components.setdefault(f.root_cause_group_id, set()).add(f.component)
+
     top_5: list[TopFindingSummary] = []
-    for f in ranked[:5]:
+    seen_rcgs: set[str] = set()
+    for f in ranked:
+        if f.root_cause_group_id in seen_rcgs:
+            continue
+        seen_rcgs.add(f.root_cause_group_id)
         span = f.sink_span or f.declaration_span
         if span is not None:
             loc = f"{span.path}:{span.start_line}" if span.start_line else span.path
         else:
             loc = f.component
+        shared_count = len(group_components.get(f.root_cause_group_id, set()))
+        impact = (
+            f"{f.reasoning} (shared across {shared_count} components)"
+            if shared_count > 1
+            else f.reasoning
+        )
         top_5.append(
             TopFindingSummary(
                 finding_id=f.finding_id,
                 title=f.title,
                 severity=f.severity,
                 owasp_id=f.owasp_mapping.primary_id if f.owasp_mapping.status == "mapped" else None,
-                impact_summary=f.reasoning,
+                impact_summary=impact,
                 location=loc,
                 remediation=f.remediation,
             )
         )
+        if len(top_5) >= 5:
+            break
 
     if scan_status == "failed":
         tldr = "Scan failed before completing static inspection; review diagnostics for root cause."
@@ -710,6 +860,20 @@ def run_scan(
     diagnostics.extend(pkg_result.diagnostics)
     analysis_boundaries.extend(pkg_result.analysis_boundaries)
 
+    # Stage 2b: MCP launcher configuration static analysis
+    _notify("mcp_config:start", "Inspecting MCP launcher configurations")
+    t0 = time.monotonic()
+    mcp_cfg_result: McpConfigAnalysisResult = analyze_mcp_config_files(
+        inventory, server_id=resolved_server_id, deadline=deadline
+    )
+    stage_durations["tier1_mcp_config"] = time.monotonic() - t0
+    _notify(
+        "mcp_config:done",
+        f"{mcp_cfg_result.status}, {stage_durations['tier1_mcp_config'] * 1000:.0f}ms",
+    )
+    diagnostics.extend(mcp_cfg_result.diagnostics)
+    analysis_boundaries.extend(mcp_cfg_result.analysis_boundaries)
+
     # Stage 3: Python AST engine (Branch B hook)
     _notify("python_ast:start", "Running Python AST analysis")
     if enable_python_ast:
@@ -939,6 +1103,7 @@ def run_scan(
     t0 = time.monotonic()
     raw_findings: list[Finding] = []
     raw_findings.extend(pkg_result.findings)
+    raw_findings.extend(mcp_cfg_result.findings)
     raw_findings.extend(sca_result.findings)
     raw_findings.extend(py_data["findings"])
     raw_findings.extend(sg_result.findings)
@@ -947,8 +1112,14 @@ def run_scan(
         raw_findings, semgrep_behavior_classes=sg_result.behavior_classes
     )
 
-    # Attach file-level install-time hook/binding.gyp provenance to findings confirmed by AST/Semgrep detectors
+    # Attach file-level install-time hook/binding.gyp and MCP launcher provenance to findings confirmed by AST/Semgrep
     _attach_install_script_provenance(findings, pkg_result.install_script_provenance)
+    _attach_launcher_provenance(findings, mcp_cfg_result.launcher_target_provenance)
+    _demote_unreferenced_test_sink_findings(
+        findings,
+        protected_paths=pkg_result.entrypoint_paths | _find_runtime_imported_test_paths(inventory),
+        allow_demotion=not mcp_cfg_result.has_unresolved_launcher_target,
+    )
     frameworks = sorted(set(pkg_result.frameworks) | set(py_data["frameworks"]))
     findings = apply_taxonomy_mappings(findings, frameworks=frameworks)
 
@@ -988,6 +1159,14 @@ def run_scan(
             partial_reasons.append(
                 f"{uninspected_gyp} binding.gyp install-time command target(s) could not be inspected"
             )
+
+    if mcp_cfg_result.status == "partial":
+        if any(b.kind == "budget_exceeded" for b in mcp_cfg_result.analysis_boundaries):
+            partial_reasons.append("MCP configuration analysis reached cutoff deadline")
+        if any(d.get("kind") == "mcp_config_parse_error" for d in mcp_cfg_result.diagnostics):
+            partial_reasons.append("Malformed MCP configuration JSON encountered")
+        if any(d.get("kind") == "mcp_config_invalid_structure" for d in mcp_cfg_result.diagnostics):
+            partial_reasons.append("Unsupported or invalid MCP configuration structure encountered")
 
     py_files = inventory.python_files()
     py_has_dynamic_dispatch = any(
@@ -1076,11 +1255,15 @@ def run_scan(
         findings, scan_status=scan_status, partial_reasons=partial_reasons
     )
 
+    has_config_files = bool(
+        inventory.package_json_files() or inventory.binding_gyp_files() or inventory.mcp_config_files()
+    )
+    config_partial = pkg_result.status == "partial" or mcp_cfg_result.status == "partial"
     surfaces: dict[str, str] = {
         "bootstrap": "scanned" if (inventory.files and scan_status == "complete") else "partial",
         "config": (
-            ("scanned" if pkg_result.status == "complete" else "partial")
-            if (inventory.package_json_files() or inventory.binding_gyp_files())
+            ("partial" if config_partial else "scanned")
+            if has_config_files
             else "none_found"
         ),
     }
@@ -1121,6 +1304,7 @@ def run_scan(
     engines: list[dict[str, Any]] = [
         {"name": "source_inventory", "version": __version__, "status": inv_status},
         {"name": "package_json_analyzer", "version": __version__, "status": pkg_result.status},
+        {"name": "mcp_config_analyzer", "version": __version__, "status": mcp_cfg_result.status},
         {
             "name": "sca_osv",
             "version": __version__,
