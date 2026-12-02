@@ -5,6 +5,7 @@ import ast
 from copy import deepcopy
 from pathlib import PurePosixPath
 import posixpath
+import re
 from dataclasses import dataclass, field, replace
 
 from ..models import (AnalysisBoundary, Finding, RedactedEvidence, TraceStep,
@@ -21,6 +22,17 @@ from .flow import (
 )
 
 _MAX_STARRED_EXTRA = 32
+
+
+def _is_python_executable(val: Value) -> bool:
+    if val.ref == "sys.executable":
+        return True
+    if not isinstance(val.constant, str) or not val.constant:
+        return False
+    base = val.constant.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return bool(re.fullmatch(r"python(\d+(\.\d+)*)?", base))
 from .index import Module, Registration, dotted, literal, location
 from .patterns import match_pattern, pattern_constants
 from .shell_words import safe_word_regex, shell_fragments
@@ -308,8 +320,7 @@ class Frame:
             return
         target = None
         rest = ()
-        if len(argv) > 1 and (argv[0].ref == "sys.executable" or
-                              argv[0].constant in {"python", "python3", "python.exe"}):
+        if len(argv) > 1 and _is_python_executable(argv[0]):
             cursor = 1
             while cursor < len(argv) and argv[cursor].constant in {"-I", "-B", "-u", "-s", "-O", "-OO", "-E", "-S"}:
                 cursor += 1
@@ -541,8 +552,15 @@ class Frame:
         initial.update(continuing[0])
         for branch in continuing[1:]:
             seen: dict[tuple[int, int], Value] = {}
+            seen_fields: dict[tuple[int, int], dict[str, Value]] = {}
             for key in initial.keys() | branch.keys():
-                initial[key] = joined(initial.get(key, ABSENT_VALUE), branch.get(key, ABSENT_VALUE), seen)
+                initial[key] = joined(
+                    initial.get(key, ABSENT_VALUE),
+                    branch.get(key, ABSENT_VALUE),
+                    seen,
+                    None,
+                    seen_fields,
+                )
         return True
 
     def match(self, node):
@@ -864,18 +882,22 @@ class Frame:
                 return self.invoke(node, *method, [*bound, *args], kw, possible=possible)
         return None
 
-    def _collect_mutable_values(self, roots) -> dict[int, Value]:
+    def _collect_mutable_values(self, roots) -> tuple[dict[int, Value], dict[int, dict[str, Value]]]:
         tracked: dict[int, Value] = {}
+        tracked_fields: dict[int, dict[str, Value]] = {}
         visited: set[int] = set()
         stack = [root for root in roots if isinstance(root, Value)]
         while stack:
             val = stack.pop()
+            if val is ABSENT_VALUE:
+                continue
             vid = id(val)
             if vid in visited:
                 continue
             visited.add(vid)
             if val.ref in self.engine.index.classes or val.fields:
                 tracked[vid] = val
+                tracked_fields[id(val.fields)] = val.fields
             stack.extend(val.fields.values())
             stack.extend(val.items)
             stack.extend(val.prefix_items)
@@ -883,9 +905,9 @@ class Frame:
             if val.bound_to is not None:
                 stack.append(val.bound_to)
             stack.extend(val.choices)
-        return tracked
+        return tracked, tracked_fields
 
-    def _expand_call_args(self, arg_nodes) -> list[list[Value]]:
+    def _expand_call_args(self, arg_nodes) -> tuple[list[list[Value]], bool]:
         variants: list[list[Value]] = [[]]
         capped = False
         max_call_args = max(64, len(arg_nodes) + 16)
@@ -989,9 +1011,9 @@ class Frame:
                 variants = expanded
         if capped:
             self.incomplete("budget_exceeded", "Starred call argument combinations exceed the bounded call variants.")
-        return variants
+        return variants, capped
 
-    def _invoke_call(self, node, name, recv, callee, args, kw, *, possible=False) -> Value:
+    def _invoke_call(self, node, name, recv, callee, args, kw, *, possible=False, uncertain_args=False) -> Value:
         if callee.unresolved_callable:
             self.incomplete("dynamic_dispatch", "Indirect callable could not be resolved exhaustively.")
         if callee.choices:
@@ -1038,7 +1060,7 @@ class Frame:
                     other = Value(ref="list", items=(other,), marks=other.marks)
                 self.env[owner_name] = self.concatenate(recv, other)
                 return Value()
-        return rules.call(self, node, name, recv, args, kw)
+        return rules.call(self, node, name, recv, args, kw, uncertain_args=uncertain_args)
 
     def value(self, node) -> Value:
         self.engine.tick()
@@ -1094,7 +1116,7 @@ class Frame:
                     if is_builtin and (container := ref.removeprefix("builtins.")) in rules.GENERIC_CONTAINERS:
                         callee = Value(ref=container)
                 name = callee.ref
-            arg_variants = self._expand_call_args(node.args)
+            arg_variants, call_capped = self._expand_call_args(node.args)
             kw = {}
             for keyword in node.keywords:
                 value = self.value(keyword.value)
@@ -1102,11 +1124,14 @@ class Frame:
                     kw.update(value.fields)
                 else:
                     kw[keyword.arg] = value
+            uncertain_args = len(arg_variants) > 1 or call_capped
             if len(arg_variants) == 1:
-                return self._invoke_call(node, name, recv, callee, arg_variants[0], kw)
+                return self._invoke_call(
+                    node, name, recv, callee, arg_variants[0], kw, uncertain_args=uncertain_args
+                )
             initial = self.env
             orig_self = self.method_self
-            tracked = self._collect_mutable_values([
+            tracked, tracked_fields = self._collect_mutable_values([
                 *initial.values(),
                 recv,
                 callee,
@@ -1128,7 +1153,10 @@ class Frame:
                     self.method_self = deepcopy(orig_self, memo)
                 try:
                     returns.append(
-                        self._invoke_call(node, name, variant_recv, variant_callee, variant_args, variant_kw, possible=True)
+                        self._invoke_call(
+                            node, name, variant_recv, variant_callee, variant_args, variant_kw,
+                            possible=True, uncertain_args=True,
+                        )
                     )
                 except DeferredCall:
                     self.deferred = True
@@ -1142,13 +1170,31 @@ class Frame:
             merged_env = dict(paths[0])
             merged_ret = returns[0]
             cur_map = {oid: memos[0][oid] for oid in tracked if oid in memos[0]}
+            cur_fields = {fid: memos[0][fid] for fid in tracked_fields if fid in memos[0]}
             if len(paths) == 1:
                 seen: dict[tuple[int, int], Value] = {}
+                seen_fields: dict[tuple[int, int], dict[str, Value]] = {}
                 reuse = {(id(cur_map[oid]), id(cur_map[oid])): orig for oid, orig in tracked.items() if oid in cur_map}
-                next_env = {k: joined(val, val, seen, reuse) for k, val in merged_env.items()}
-                merged_ret = joined(merged_ret, merged_ret, seen, reuse)
+                reuse_fields = {
+                    (id(cur_fields[fid]), id(cur_fields[fid])): orig_f
+                    for fid, orig_f in tracked_fields.items()
+                    if fid in cur_fields
+                }
+                next_env = {k: joined(val, val, seen, reuse, seen_fields, reuse_fields) for k, val in merged_env.items()}
+                merged_ret = joined(merged_ret, merged_ret, seen, reuse, seen_fields, reuse_fields)
                 for val in cur_map.values():
-                    joined(val, val, seen, reuse)
+                    joined(val, val, seen, reuse, seen_fields, reuse_fields)
+                for fid, fdict in cur_fields.items():
+                    fpair = (id(fdict), id(fdict))
+                    if fpair not in seen_fields:
+                        orig_f = tracked_fields[fid]
+                        merged_f = {
+                            k: joined(v, v, seen, reuse, seen_fields, reuse_fields)
+                            for k, v in fdict.items()
+                        }
+                        orig_f.clear()
+                        orig_f.update(merged_f)
+                        seen_fields[fpair] = orig_f
                 initial.clear()
                 initial.update(next_env)
                 self.env = initial
@@ -1156,6 +1202,7 @@ class Frame:
             for idx in range(1, len(paths)):
                 is_last = idx == len(paths) - 1
                 seen = {}
+                seen_fields = {}
                 reuse = (
                     {
                         (id(cur_map[oid]), id(memos[idx][oid])): tracked[oid]
@@ -1165,16 +1212,46 @@ class Frame:
                     if is_last
                     else None
                 )
+                reuse_fields = (
+                    {
+                        (id(cur_fields[fid]), id(memos[idx][fid])): tracked_fields[fid]
+                        for fid in cur_fields
+                        if fid in memos[idx]
+                    }
+                    if is_last
+                    else None
+                )
                 next_env = {
-                    k: joined(merged_env.get(k, ABSENT_VALUE), paths[idx].get(k, ABSENT_VALUE), seen, reuse)
+                    k: joined(merged_env.get(k, ABSENT_VALUE), paths[idx].get(k, ABSENT_VALUE), seen, reuse, seen_fields, reuse_fields)
                     for k in merged_env.keys() | paths[idx].keys()
                 }
-                merged_ret = joined(merged_ret, returns[idx], seen, reuse)
+                merged_ret = joined(merged_ret, returns[idx], seen, reuse, seen_fields, reuse_fields)
                 cur_map = {
-                    oid: joined(cur_map[oid], memos[idx][oid], seen, reuse)
+                    oid: joined(cur_map[oid], memos[idx][oid], seen, reuse, seen_fields, reuse_fields)
                     for oid in cur_map
                     if oid in memos[idx]
                 }
+                next_fields: dict[int, dict[str, Value]] = {}
+                for fid in cur_fields:
+                    if fid not in memos[idx]:
+                        continue
+                    lf = cur_fields[fid]
+                    rf = memos[idx][fid]
+                    fpair = (id(lf), id(rf))
+                    if fpair in seen_fields:
+                        next_fields[fid] = seen_fields[fpair]
+                    else:
+                        target_f = tracked_fields[fid] if is_last else {}
+                        seen_fields[fpair] = target_f
+                        merged_f = {
+                            k: joined(lf.get(k, ABSENT_VALUE), rf.get(k, ABSENT_VALUE), seen, reuse, seen_fields, reuse_fields)
+                            for k in lf.keys() | rf.keys()
+                        }
+                        if is_last:
+                            target_f.clear()
+                        target_f.update(merged_f)
+                        next_fields[fid] = target_f
+                cur_fields = next_fields
                 merged_env = next_env
             initial.clear()
             initial.update(merged_env)
@@ -1194,6 +1271,32 @@ class Frame:
             max_len: int | None = 0
             for elt_node, elt in zip(node.elts, elts):
                 if isinstance(elt_node, ast.Starred):
+                    if isinstance(elt.constant, str):
+                        str_len = len(elt.constant)
+                        min_len += str_len
+                        if max_len is not None:
+                            max_len += str_len
+                        chars = tuple(Value(constant=ch, marks=elt.marks) for ch in elt.constant[:513])
+                        if exact and len(items) + str_len > 512:
+                            overflow = True
+                            exact = False
+                            tail_sources.extend(items[16:])
+                            if prefix_open:
+                                overflow_start = max(0, 16 - len(prefix))
+                                prefix.extend(chars[:overflow_start])
+                                tail_sources.extend(chars[overflow_start:])
+                                if str_len > 513:
+                                    tail_sources.append(elt)
+                                prefix_open = False
+                            else:
+                                tail_sources.append(elt)
+                        elif exact:
+                            items.extend(chars)
+                            if prefix_open:
+                                prefix.extend(chars[: max(0, 512 - len(prefix))])
+                        else:
+                            tail_sources.append(elt)
+                        continue
                     emin, emax = length_bounds(elt)
                     min_len += emin
                     max_len = (max_len + emax) if (max_len is not None and emax is not None) else None

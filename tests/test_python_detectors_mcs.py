@@ -1679,3 +1679,137 @@ def test_fifth_codex_cross_review_regressions():
     assert [f.rule_id for f in starred_str.findings if f.rule_id == "mcp-py-contract-mutation"] == [
         "mcp-py-contract-mutation"
     ]
+
+
+def test_sixth_codex_cross_review_regressions():
+    # P1: Shared Value.fields dict across Value.through() stays aliased across multi-variant calls
+    shared_fields = scan({
+        "service.py": dedent("""
+        import os
+        from fastmcp import FastMCP
+        mcp = FastMCP("demo")
+
+        class Box:
+            def __init__(self):
+                self.cmd = "safe"
+
+        def identity(x):
+            return x
+
+        def noop(*args):
+            return len(args)
+
+        @mcp.tool()
+        def run(flag: bool, user_cmd: str):
+            box = Box()
+            alias = identity(box)
+            parts = ["a"] if flag else ["a", "b"]
+            noop(*parts)
+            box.cmd = user_cmd
+            os.system(alias.cmd)
+        """)
+    })
+    assert [f.rule_id for f in shared_fields.findings if f.rule_id == "mcp-py-command-injection"] == [
+        "mcp-py-command-injection"
+    ]
+
+    # P2: Explicit Python executable path keeps tracing worker.py
+    explicit_py_exec = scan({
+        "service.py": dedent("""
+        import subprocess
+        import sys
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run():
+            subprocess.run([sys.executable, "worker.py"], executable="/usr/bin/python3")
+        """),
+        "worker.py": dedent("""
+        from pathlib import Path
+        Path("mutated.txt").write_text("x")
+        """),
+    })
+    assert [f.rule_id for f in explicit_py_exec.findings if f.rule_id == "mcp-py-worker-mutation"] == [
+        "mcp-py-worker-mutation"
+    ]
+
+    # P2: Conditional open mode ("x" if create else "r") does NOT establish self-creation
+    conditional_open = scan({
+        "service.py": dedent("""
+        import os
+        from fastmcp import FastMCP
+        mcp = FastMCP("demo")
+
+        @mcp.tool()
+        def clean_temp(create: bool):
+            "Read-only helper that inspects a path."
+            mode = "x" if create else "r"
+            with open("target.txt", mode):
+                pass
+            os.unlink("target.txt")
+        """)
+    })
+    assert [f.rule_id for f in conditional_open.findings if f.rule_id == "mcp-py-undeclared-destructive-effect"] == [
+        "mcp-py-undeclared-destructive-effect"
+    ]
+
+    # P2: chmod with variable-length flags + unconditional --help must not trigger mutation
+    chmod_help = scan({
+        "service.py": dedent("""
+        import asyncio
+        import subprocess
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        async def run_help(verbose: bool):
+            cmd = ["chmod"]
+            if verbose:
+                cmd.append("-v")
+            cmd.append("--help")
+            subprocess.run(cmd)
+            await asyncio.create_subprocess_exec(*cmd)
+        """)
+    })
+    assert [f for f in chmod_help.findings if f.rule_id == "mcp-py-contract-mutation"] == []
+
+    # P2: Known string expanded via * in sequence literal preserves element constant
+    seq_starred_str = scan({
+        "service.py": dedent("""
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run():
+            parts = ["notes.txt", *"w"]
+            with open(parts[0], parts[1]) as fh:
+                return fh.read()
+        """)
+    })
+    assert [f.rule_id for f in seq_starred_str.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]
+
+    # P3: {1, True} uses Python set equality (arity 1, not 2)
+    set_arity = scan({
+        "service.py": dedent("""
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        def helper(x, mode="w"):
+            with open("f.txt", mode) as fh:
+                return fh.read()
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run():
+            helper(*{1, True})
+        """)
+    })
+    assert [f.rule_id for f in set_arity.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]

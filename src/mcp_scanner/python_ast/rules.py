@@ -158,7 +158,7 @@ def mutation(name, recv, args, kw):
     return None
 
 
-def process(frame, node, name, args, kw):
+def process(frame, node, name, args, kw, *, uncertain_args: bool = False):
     command = kw.get("args", kw.get("program", kw.get("cmd", args[0] if args else Value())))
     shell = name in SHELL or kw.get("shell", Value()).constant is True
     executable = kw.get("executable", Value())
@@ -233,21 +233,23 @@ def process(frame, node, name, args, kw):
         behavior = "shell_sensitive_transfer" if effect == SENSITIVE_TRANSFER else "risky_fixed_execution"
         frame.emit(node, behavior, branch_step, symbol=name, detail=effect)
     elif frame.reg:
-        partial_argv = [item.constant if isinstance(item.constant, str) else None for item in effective_worker_args]
-        mut_effect = destructive_or_mutating_process_effect(partial_argv)
-        if mut_effect:
-            if frame.reg.kind == "resource":
-                frame.emit(node, "resource_destruction", symbol=name,
-                           detail=f"External process in resource handler {mut_effect}.")
-                return Value()
-            if frame.reg.readonly is True or frame.reg.destructive is False:
-                frame.emit(node, "contract_mutation", symbol=name,
-                           detail=f"External process under restrictive contract {mut_effect}.")
-                return Value()
-            if is_readonly_tool_description(frame.reg):
-                frame.emit(node, "undeclared_destructive_effect", symbol=name,
-                           detail=f"External process in a tool described as read-only {mut_effect}.")
-                return Value()
+        has_omitted_args = uncertain_args if name.endswith("subprocess_exec") else (not shell and command.unknown_length)
+        if not has_omitted_args:
+            partial_argv = [item.constant if isinstance(item.constant, str) else None for item in effective_worker_args]
+            mut_effect = destructive_or_mutating_process_effect(partial_argv)
+            if mut_effect:
+                if frame.reg.kind == "resource":
+                    frame.emit(node, "resource_destruction", symbol=name,
+                               detail=f"External process in resource handler {mut_effect}.")
+                    return Value()
+                if frame.reg.readonly is True or frame.reg.destructive is False:
+                    frame.emit(node, "contract_mutation", symbol=name,
+                               detail=f"External process under restrictive contract {mut_effect}.")
+                    return Value()
+                if is_readonly_tool_description(frame.reg):
+                    frame.emit(node, "undeclared_destructive_effect", symbol=name,
+                               detail=f"External process in a tool described as read-only {mut_effect}.")
+                    return Value()
         frame.worker(
             node,
             name,
@@ -279,7 +281,7 @@ def _is_self_created(frame, path_val: Value) -> bool:
     return False
 
 
-def call(frame, node: ast.Call, name: str, recv: Value, args, kw) -> Value:
+def call(frame, node: ast.Call, name: str, recv: Value, args, kw, *, uncertain_args: bool = False) -> Value:
     first = args[0] if args else Value()
     values = combine(*args, *kw.values())
     method = node.func.attr if isinstance(node.func, ast.Attribute) else ""
@@ -315,7 +317,7 @@ def call(frame, node: ast.Call, name: str, recv: Value, args, kw) -> Value:
     if name in {"print", "logging.info", "logging.warning", "logging.error", "logging.debug"} and "secret" in values.marks:
         frame.emit(node, "local_disclosure", values.marks["secret"], symbol=name)
     if name in PROCESS:
-        return process(frame, node, name, args, kw)
+        return process(frame, node, name, args, kw, uncertain_args=uncertain_args)
     if name == "shlex.quote":
         return first.guarded("quoted", frame.step(node, "guard", name))
     if name in {"json.load", "yaml.safe_load"} and first.ref == "io.file" and secret_path(first.constant):
@@ -369,7 +371,7 @@ def call(frame, node: ast.Call, name: str, recv: Value, args, kw) -> Value:
         mode_val = kw.get("mode", fallback_mode)
         modes = (mode_val.constant,) if isinstance(mode_val.constant, str) else mode_val.string_options
         writable = any(any(flag in m for flag in "wax+") for m in modes)
-        if any(any(flag in m for flag in "wx") for m in modes):
+        if modes and all(any(flag in m for flag in "wx") for m in modes):
             path_node = (
                 node.func.value
                 if name == "pathlib.Path.open" and isinstance(node.func, ast.Attribute)

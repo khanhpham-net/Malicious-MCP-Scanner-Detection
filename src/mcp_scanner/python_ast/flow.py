@@ -109,13 +109,13 @@ def _tail_marks(value: Value, common: int) -> dict[str, tuple[TraceStep, ...]]:
     return combine(*parts).marks
 
 
-def _distinct_constants(items: tuple[Value, ...]) -> bool:
+def _constant_set_cardinality(items: tuple[Value, ...]) -> int | None:
     if not all(item.constant is not None for item in items):
-        return False
+        return None
     try:
-        return len({(type(item.constant), item.constant) for item in items}) == len(items)
+        return len({item.constant for item in items})
     except TypeError:
-        return False
+        return None
 
 
 def length_bounds(value: Value) -> tuple[int, int | None]:
@@ -123,8 +123,11 @@ def length_bounds(value: Value) -> tuple[int, int | None]:
         if value.ref in ORDERED_SEQUENCE_REFS:
             return len(value.items), len(value.items)
         if value.ref == "set":
-            if len(value.items) <= 1 or _distinct_constants(value.items):
+            if len(value.items) <= 1:
                 return len(value.items), len(value.items)
+            card = _constant_set_cardinality(value.items)
+            if card is not None:
+                return card, card
             return 1, len(value.items)
         return 0, None
     return max(value.min_length, len(value.prefix_items)), value.max_length
@@ -135,12 +138,18 @@ def joined(
     right: Value,
     _seen: dict[tuple[int, int], Value] | None = None,
     _reuse: dict[tuple[int, int], Value] | None = None,
+    _seen_fields: dict[tuple[int, int], dict[str, Value]] | None = None,
+    _reuse_fields: dict[tuple[int, int], dict[str, Value]] | None = None,
 ) -> Value:
     pair = (id(left), id(right))
-    if left is right and (not _reuse or pair not in _reuse):
+    if left is right and (not _reuse or pair not in _reuse) and (
+        not _reuse_fields or (id(left.fields), id(right.fields)) not in _reuse_fields
+    ):
         return left
     if _seen is None:
         _seen = {}
+    if _seen_fields is None:
+        _seen_fields = {}
     if pair in _seen:
         return _seen[pair]
     target = _reuse.get(pair) if _reuse else None
@@ -177,7 +186,7 @@ def joined(
             if isinstance(lp, str) and isinstance(rp, str) and lp == rp:
                 merged_parts.append(lp)
             elif isinstance(lp, Value) and isinstance(rp, Value):
-                merged_parts.append(joined(lp, rp, _seen, _reuse))
+                merged_parts.append(joined(lp, rp, _seen, _reuse, _seen_fields, _reuse_fields))
             else:
                 compatible_parts = False
                 break
@@ -185,13 +194,13 @@ def joined(
             shell_parts = tuple(merged_parts)
 
     bound_to = (
-        joined(left.bound_to, right.bound_to, _seen, _reuse)
+        joined(left.bound_to, right.bound_to, _seen, _reuse, _seen_fields, _reuse_fields)
         if left.bound_to is not None and right.bound_to is not None
         else None
     )
     super_after = left.super_after if left.super_after == right.super_after else ""
     choices = (
-        tuple(joined(a, b, _seen, _reuse) for a, b in zip(left.choices, right.choices))
+        tuple(joined(a, b, _seen, _reuse, _seen_fields, _reuse_fields) for a, b in zip(left.choices, right.choices))
         if left.choices and right.choices and len(left.choices) == len(right.choices)
         else ()
     )
@@ -212,7 +221,7 @@ def joined(
         if same_exact and compatible_exact:
             if not ref:
                 ref = "sequence"
-            items = tuple(joined(a, b, _seen, _reuse) for a, b in zip(left.items, right.items))
+            items = tuple(joined(a, b, _seen, _reuse, _seen_fields, _reuse_fields) for a, b in zip(left.items, right.items))
         else:
             unknown_length = True
             lmin, lmax = length_bounds(left)
@@ -225,21 +234,42 @@ def joined(
                 right_p = right.prefix_items if right.unknown_length else right.items
                 if left_p and right_p:
                     common = min(len(left_p), len(right_p))
-                    prefix_items = tuple(joined(a, b, _seen, _reuse) for a, b in zip(left_p[:common], right_p[:common]))
+                    prefix_items = tuple(
+                        joined(a, b, _seen, _reuse, _seen_fields, _reuse_fields)
+                        for a, b in zip(left_p[:common], right_p[:common])
+                    )
             suffix_marks = combine(
                 Value(marks=_tail_marks(left, common)),
                 Value(marks=_tail_marks(right, common)),
             ).marks
             min_length = max(min_length, len(prefix_items))
 
-    fields = (
-        {
-            k: joined(left.fields.get(k, ABSENT_VALUE), right.fields.get(k, ABSENT_VALUE), _seen, _reuse)
-            for k in left.fields.keys() | right.fields.keys()
-        }
-        if left.fields or right.fields
-        else {}
-    )
+    if left.fields or right.fields:
+        fpair = (id(left.fields), id(right.fields))
+        if fpair in _seen_fields:
+            fields = _seen_fields[fpair]
+        else:
+            target_fields = _reuse_fields.get(fpair) if _reuse_fields else None
+            fields = target_fields if target_fields is not None else {}
+            _seen_fields[fpair] = fields
+            merged_entries = {
+                k: joined(
+                    left.fields.get(k, ABSENT_VALUE),
+                    right.fields.get(k, ABSENT_VALUE),
+                    _seen,
+                    _reuse,
+                    _seen_fields,
+                    _reuse_fields,
+                )
+                for k in left.fields.keys() | right.fields.keys()
+            }
+            if target_fields is not None:
+                target_fields.clear()
+                target_fields.update(merged_entries)
+            else:
+                fields.update(merged_entries)
+    else:
+        fields = {}
 
     result.constant = constant
     result.is_none = is_none
