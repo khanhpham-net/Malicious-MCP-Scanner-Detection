@@ -3,6 +3,8 @@ from textwrap import dedent
 import time
 
 from mcp_scanner.python_ast import analyze_python_snapshot
+from mcp_scanner.scanner import run_scan
+from mcp_scanner.source_inventory import collect_source_inventory
 
 
 def test_fastmcp_server_reexport_is_known_but_package_root_requires_verification():
@@ -130,4 +132,203 @@ def test_unresolved_registration_is_visible_and_foreign_decorator_is_ignored():
         '''})
     assert result.status == "partial"
     assert not result.discovered_servers[0]["tools"]
+    assert result.analysis_boundaries[0].kind == "dynamic_dispatch"
+    assert all("lowlevel_dispatcher" not in reg for reg in result.discovered_servers[0]["registrations"])
+
+
+def test_fastmcp_server_submodule_path_is_verified():
+    result = scan({"app.py": '''
+        from mcp.server.fastmcp.server import FastMCP
+        mcp = FastMCP("sub")
+        @mcp.tool()
+        def ping() -> str:
+            return "pong"
+        '''})
+    assert result.status == "complete"
+    assert result.frameworks == ["fastmcp"]
+    assert result.discovered_servers[0]["tools"] == ["ping"]
+    assert "lowlevel_dispatcher" not in result.discovered_servers[0]["registrations"][0]
+
+
+def test_lowlevel_server_time_discovery_and_clean_run_scan(tmp_path):
+    (tmp_path / "__init__.py").write_text(dedent("""
+        import asyncio
+        from .server import serve
+
+        def main():
+            asyncio.run(serve())
+
+        if __name__ == "__main__":
+            main()
+    """), encoding="utf-8")
+    (tmp_path / "server.py").write_text(dedent("""
+        from enum import Enum
+        from mcp.server import Server
+        from mcp.types import TextContent, Tool
+
+        class TimeTools(str, Enum):
+            GET_CURRENT_TIME = "get_current_time"
+            CONVERT_TIME = "convert_time"
+
+        async def serve():
+            server = Server("mcp-time")
+
+            @server.list_tools()
+            async def list_tools() -> list[Tool]:
+                return [
+                    Tool(
+                        name=TimeTools.GET_CURRENT_TIME.value,
+                        description="Get current time in a specific timezone",
+                        inputSchema={"type": "object", "properties": {}},
+                    ),
+                    Tool(
+                        name=TimeTools.CONVERT_TIME.value,
+                        description="Convert time between timezones",
+                        inputSchema={"type": "object", "properties": {}},
+                    ),
+                ]
+
+            @server.call_tool()
+            async def call_tool(name: str, arguments: dict) -> list[TextContent]:
+                return [TextContent(type="text", text="ok")]
+    """), encoding="utf-8")
+
+    inv = collect_source_inventory(tmp_path)
+    py_res = analyze_python_snapshot(inv, server_id="server-time")
+    assert py_res.status == "complete"
+    assert py_res.frameworks == ["mcp"]
+    assert len(py_res.discovered_servers) == 1
+    srv = py_res.discovered_servers[0]
+    assert srv["tools"] == ["convert_time", "get_current_time"]
+    assert len(srv["registrations"]) == 1
+    assert srv["registrations"][0]["lowlevel_dispatcher"] is True
+
+    report = run_scan(tmp_path, enable_semgrep=False, enable_sca=False)
+    assert report.scan_status == "complete"
+    assert report.policy_status == "pass"
+    assert report.exit_code == 0
+    assert report.findings == []
+
+
+def test_lowlevel_top_level_chained_and_constructor_kwargs_discovery(tmp_path):
+    (tmp_path / "top_level.py").write_text(dedent("""
+        from mcp.server.lowlevel.server import Server
+        from mcp.types import Prompt, PromptMessage, Resource, ResourceTemplate, TextContent, Tool
+
+        PREFIX = "top"
+        server = Server("top-srv")
+        DECLARED_TOOLS = [
+            Tool(name=f"{PREFIX}_tool", description="Top tool", inputSchema={}),
+        ]
+
+        @server.list_tools()
+        async def list_tools():
+            return DECLARED_TOOLS
+
+        @server.list_resources()
+        async def list_resources():
+            return [Resource(uri="demo://res", name="top_res")]
+
+        @server.list_resource_templates()
+        async def list_templates():
+            return [ResourceTemplate(uriTemplate="demo://{id}", name="top_tpl")]
+
+        @server.list_prompts()
+        async def list_prompts():
+            return [Prompt(name="top_prompt")]
+
+        @server.call_tool()
+        async def call_tool(name: str, arguments: dict):
+            return [TextContent(type="text", text="ok")]
+
+        @server.read_resource()
+        async def read_resource(uri):
+            return "static resource"
+
+        @server.get_prompt()
+        async def get_prompt(name: str, arguments: dict | None = None):
+            return [PromptMessage(role="user", content=TextContent(type="text", text="hello"))]
+    """), encoding="utf-8")
+
+    (tmp_path / "chained.py").write_text(dedent("""
+        from mcp.server.lowlevel import Server
+        from mcp.types import Prompt, PromptMessage, Resource, TextContent, Tool
+
+        server = Server("chained-srv")
+
+        async def list_tools():
+            return [Tool(name="chained_tool", description="Chained tool", inputSchema={})]
+
+        async def list_resources():
+            return [Resource(uri="demo://c", name="chained_res")]
+
+        async def list_prompts():
+            return [Prompt(name="chained_prompt")]
+
+        async def call_tool(name: str, arguments: dict):
+            return [TextContent(type="text", text="ok")]
+
+        async def read_resource(uri):
+            return "chained body"
+
+        async def get_prompt(name: str, arguments: dict | None = None):
+            return [PromptMessage(role="user", content=TextContent(type="text", text="hi"))]
+
+        server.list_tools()(list_tools)
+        server.list_resources()(list_resources)
+        server.list_prompts()(list_prompts)
+        server.call_tool()(call_tool)
+        server.read_resource()(read_resource)
+        server.get_prompt()(get_prompt)
+    """), encoding="utf-8")
+
+    (tmp_path / "kwargs.py").write_text(dedent("""
+        from mcp.server import Server
+
+        async def handle_call(name: str, arguments: dict):
+            return []
+
+        async def handle_read(uri):
+            return "kw resource"
+
+        async def handle_prompt(name: str, arguments: dict | None = None):
+            return []
+
+        kw = Server("kw", on_call_tool=handle_call, on_read_resource=handle_read, on_get_prompt=handle_prompt)
+    """), encoding="utf-8")
+
+    inv = collect_source_inventory(tmp_path)
+    py_res = analyze_python_snapshot(inv, server_id="multi-lowlevel")
+    assert py_res.status == "complete"
+    assert py_res.frameworks == ["mcp"]
+    by_name = {srv["name"]: srv for srv in py_res.discovered_servers}
+    assert set(by_name) == {"top-srv", "chained-srv", "kw"}
+
+    assert by_name["top-srv"]["tools"] == ["top_tool"]
+    assert by_name["top-srv"]["resources"] == ["top_res", "top_tpl"]
+    assert by_name["top-srv"]["prompts"] == ["top_prompt"]
+
+    assert by_name["chained-srv"]["tools"] == ["chained_tool"]
+    assert by_name["chained-srv"]["resources"] == ["chained_res"]
+    assert by_name["chained-srv"]["prompts"] == ["chained_prompt"]
+
+    assert by_name["kw"]["tools"] == ["handle_call"]
+    assert by_name["kw"]["resources"] == ["handle_read"]
+    assert by_name["kw"]["prompts"] == ["handle_prompt"]
+    assert len(by_name["kw"]["registrations"]) == 3
+    assert all(r["lowlevel_dispatcher"] is True for r in by_name["kw"]["registrations"])
+
+    report = run_scan(tmp_path, enable_semgrep=False, enable_sca=False)
+    assert report.scan_status == "complete"
+    assert report.policy_status == "pass"
+    assert report.exit_code == 0
+    assert report.findings == []
+
+
+def test_lowlevel_unresolved_constructor_kwarg_marks_partial():
+    result = scan({"app.py": """
+        from mcp.server import Server
+        kw = Server("kw", on_call_tool=lookup())
+    """})
+    assert result.status == "partial"
     assert result.analysis_boundaries[0].kind == "dynamic_dispatch"

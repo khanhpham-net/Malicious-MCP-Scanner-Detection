@@ -137,9 +137,20 @@ class Engine:
             env = self.module_env(module.name).copy()
             captured = self.closures.get((module.name, fn.lineno, reg.scope_calls), {})
             env.update(deepcopy(captured, self.copy_memo))
+            self_val = None
+            if reg.owner_class:
+                self_val = Value(ref=reg.owner_class)
+                if not (isinstance(env.get("self"), Value) and env["self"].ref == reg.owner_class):
+                    env["self"] = self_val
+                else:
+                    self_val = env["self"]
             frame = Frame(self, module, env, reg=reg, stack=((module.name, fn.lineno),))
+            if self_val is not None:
+                frame.method_self = self_val
             params = [*fn.args.posonlyargs, *fn.args.args, *fn.args.kwonlyargs, fn.args.vararg, fn.args.kwarg]
             for param in filter(None, params):
+                if param.arg == "self" and reg.owner_class:
+                    continue
                 annotation = dotted(param.annotation)
                 if annotation.split(".")[-1] == "Context":
                     env[param.arg] = Value()
@@ -227,6 +238,7 @@ class Frame:
             and not temporary
             and not self_created
             and self.reg
+            and not self.reg.lowlevel_dispatcher
             and rules.is_readonly_tool_description(self.reg)
         ):
             self.emit(

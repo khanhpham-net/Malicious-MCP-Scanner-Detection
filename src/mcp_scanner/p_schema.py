@@ -269,7 +269,7 @@ class _SchemaExtractor:
             for server in servers:
                 for registration in server.get("registrations", []):
                     self.tick()
-                    if registration["kind"] != "tool":
+                    if registration["kind"] != "tool" or registration.get("lowlevel_dispatcher"):
                         continue
                     span = SourceSpan.from_dict(registration["handler_span"])
                     parsed = self.modules.get(span.path)
