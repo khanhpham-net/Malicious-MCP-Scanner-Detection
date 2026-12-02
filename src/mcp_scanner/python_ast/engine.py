@@ -334,20 +334,35 @@ class Frame:
         self.emit(node, "worker_capability", symbol=name)
 
     def concatenate(self, first, second):
-        if len(first.items) + len(second.items) > 512:
-            self.engine.boundary("budget_exceeded", self.mod.path, "Sequence summary exceeds 512 elements.")
-            self.engine.result.status = "partial"
+        ordered_second = second.ref in {"list", "tuple"}
+        first_exact = not first.unknown_length and (bool(first.items) or not first.marks)
+        second_exact = ordered_second and not second.unknown_length and (bool(second.items) or not second.marks)
+        if first_exact and second_exact:
+            if len(first.items) + len(second.items) > 512:
+                self.engine.boundary("budget_exceeded", self.mod.path, "Sequence summary exceeds 512 elements.")
+                self.engine.result.status = "partial"
+                return replace(
+                    combine(first, second),
+                    ref=first.ref,
+                    prefix_items=(first.items + second.items)[:16],
+                    unknown_length=True,
+                )
+            return replace(combine(first, second), ref=first.ref, items=first.items + second.items)
+        if not first_exact:
             return replace(
                 combine(first, second),
                 ref=first.ref,
-                prefix_items=(first.items or first.prefix_items)[:16],
+                prefix_items=first.prefix_items,
+                unknown_length=True,
             )
-        if not first.items and (first.prefix_items or first.marks):
-            return replace(combine(first, second), ref=first.ref, prefix_items=first.prefix_items)
-        if not second.items and (second.prefix_items or second.marks):
-            prefix = (first.items + second.prefix_items)[:512]
-            return replace(combine(first, second), ref=first.ref, prefix_items=prefix)
-        return replace(combine(first, second), ref=first.ref, items=first.items + second.items)
+        second_prefix = second.prefix_items if ordered_second else ()
+        prefix = (first.items + second_prefix)[:512]
+        return replace(
+            combine(first, second),
+            ref=first.ref,
+            prefix_items=prefix,
+            unknown_length=True,
+        )
 
     def bind(self, target, value):
         if isinstance(target, ast.Name):
@@ -652,7 +667,7 @@ class Frame:
             )
         if key in self.engine.index.method_owners or not self.engine.summary_safe_functions[key]:
             return None
-        if any(v.fields or v.items or v.prefix_items or v.choices or v.bound_to or v.ref in self.engine.index.classes
+        if any(v.fields or v.items or v.prefix_items or v.unknown_length or v.choices or v.bound_to or v.ref in self.engine.index.classes
                for v in (*args, *kw.values())):
             return None
         worker = self.worker_effects is not None
@@ -709,7 +724,7 @@ class Frame:
         env.update({k: v.through(step) for k, v in kw.items() if k is not None})
         if fn.args.vararg:
             rest = tuple(args[len(params):])
-            env[fn.args.vararg.arg] = replace(combine(*rest), items=rest)
+            env[fn.args.vararg.arg] = replace(combine(*rest), ref="tuple", items=rest)
         frame = Frame(self.engine, module, env, reg=self.reg, stack=(*self.stack, key),
                       calls=(*self.calls, step), worker_effects=self.worker_effects,
                       control_steps=self.control_steps)
@@ -763,6 +778,79 @@ class Frame:
                 bound = [] if "staticmethod" in decorators else [receiver.bound_to if receiver.super_after else receiver]
                 return self.invoke(node, *method, [*bound, *args], kw, possible=possible)
         return None
+
+    def _expand_call_args(self, arg_nodes) -> list[list[Value]]:
+        variants: list[list[Value]] = [[]]
+        for idx, arg in enumerate(arg_nodes):
+            value = self.value(arg)
+            if not isinstance(arg, ast.Starred):
+                variants = [[*variant, value] for variant in variants]
+                continue
+            can_expand = not value.unknown_length and (
+                (value.ref in {"list", "tuple"} and (bool(value.items) or not value.marks))
+                or (value.ref == "set" and len(value.items) <= 1 and not value.marks)
+            )
+            if can_expand:
+                variants = [[*variant, *value.items] for variant in variants]
+                continue
+            prefix = value.prefix_items if value.ref in {"list", "tuple"} else ()
+            tail = combine(value)
+            extra_counts = (0, 1, 2) if idx < len(arg_nodes) - 1 else (0, 1)
+            variants = [
+                [*variant, *prefix, *([tail] * count)]
+                for variant in variants
+                for count in extra_counts
+            ][:4]
+        return variants
+
+    def _invoke_call(self, node, name, recv, callee, args, kw, *, possible=False) -> Value:
+        if callee.unresolved_callable:
+            self.incomplete("dynamic_dispatch", "Indirect callable could not be resolved exhaustively.")
+        if callee.choices:
+            returns = []
+            for choice in callee.choices:
+                resolved = self.first_party_call(node, choice, args, kw, possible=True)
+                if resolved is not None:
+                    returns.append(resolved)
+            if len(returns) < len(callee.choices):
+                self.incomplete("dynamic_dispatch", "Some first-party dispatch targets could not be summarized.")
+            if returns:
+                result = returns[0]
+                for alternative in returns[1:]:
+                    result = joined(result, alternative)
+                return result
+        if (not callee.unresolved_callable and not name and isinstance(node.func, ast.Name)
+                and node.func.id in self.env and self.reg):
+            self.incomplete("dynamic_dispatch", "Indirect callable could not be resolved.")
+        if name in {"anyio.run", "trio.run"} and args:
+            runner_res = self.first_party_call(node, args[0], args[1:], {}, possible=possible)
+            if runner_res is not None:
+                return runner_res
+        resolved = self.first_party_call(node, callee, args, kw, possible=possible)
+        if resolved is not None:
+            return resolved
+        owner = callee.bound_to
+        if owner and owner.ref in self.engine.index.classes:
+            if self.engine.index.has_external_base(owner.ref):
+                self.engine.boundary("external_lib", self.mod.path, "Inherited method belongs to an external base class.")
+            else:
+                self.incomplete("dynamic_dispatch", "Unresolved first-party method.")
+        if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+            owner_name = node.func.value.id
+            if node.func.attr == "update" and owner_name in self.env and (recv.ref == "dict" or recv.fields):
+                fields = dict(recv.fields)
+                if args:
+                    fields.update(args[0].fields)
+                fields.update({k: v for k, v in kw.items() if k})
+                self.env[owner_name] = replace(combine(*fields.values()), ref="dict", fields=fields)
+                return Value()
+            if recv.ref == "list" and args and node.func.attr in {"append", "extend"}:
+                other = args[0]
+                if node.func.attr == "append":
+                    other = Value(ref="list", items=(other,), marks=other.marks)
+                self.env[owner_name] = self.concatenate(recv, other)
+                return Value()
+        return rules.call(self, node, name, recv, args, kw)
 
     def value(self, node) -> Value:
         self.engine.tick()
@@ -818,19 +906,7 @@ class Frame:
                     if is_builtin and (container := ref.removeprefix("builtins.")) in rules.GENERIC_CONTAINERS:
                         callee = Value(ref=container)
                 name = callee.ref
-            args = []
-            for arg in node.args:
-                value = self.value(arg)
-                if isinstance(arg, ast.Starred):
-                    if value.items:
-                        args.extend(value.items)
-                    elif value.prefix_items:
-                        args.extend(value.prefix_items)
-                        args.append(combine(value))
-                    else:
-                        args.append(value)
-                else:
-                    args.append(value)
+            arg_variants = self._expand_call_args(node.args)
             kw = {}
             for keyword in node.keywords:
                 value = self.value(keyword.value)
@@ -838,56 +914,86 @@ class Frame:
                     kw.update(value.fields)
                 else:
                     kw[keyword.arg] = value
-            if callee.unresolved_callable:
-                self.incomplete("dynamic_dispatch", "Indirect callable could not be resolved exhaustively.")
-            if callee.choices:
-                returns = []
-                for choice in callee.choices:
-                    resolved = self.first_party_call(node, choice, args, kw, possible=True)
-                    if resolved is not None:
-                        returns.append(resolved)
-                if len(returns) < len(callee.choices):
-                    self.incomplete("dynamic_dispatch", "Some first-party dispatch targets could not be summarized.")
-                if returns:
-                    result = returns[0]
-                    for alternative in returns[1:]:
-                        result = joined(result, alternative)
-                    return result
-            if (not callee.unresolved_callable and not name and isinstance(node.func, ast.Name)
-                    and node.func.id in self.env and self.reg):
-                self.incomplete("dynamic_dispatch", "Indirect callable could not be resolved.")
-            if name in {"anyio.run", "trio.run"} and args:
-                runner_res = self.first_party_call(node, args[0], args[1:], {})
-                if runner_res is not None:
-                    return runner_res
-            resolved = self.first_party_call(node, callee, args, kw)
-            if resolved is not None:
-                return resolved
-            owner = callee.bound_to
-            if owner and owner.ref in self.engine.index.classes:
-                if self.engine.index.has_external_base(owner.ref):
-                    self.engine.boundary("external_lib", self.mod.path, "Inherited method belongs to an external base class.")
-                else:
-                    self.incomplete("dynamic_dispatch", "Unresolved first-party method.")
-            if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
-                owner = node.func.value.id
-                if node.func.attr == "update" and owner in self.env and (recv.ref == "dict" or recv.fields):
-                    fields = dict(recv.fields)
-                    if args:
-                        fields.update(args[0].fields)
-                    fields.update({k: v for k, v in kw.items() if k})
-                    self.env[owner] = replace(combine(*fields.values()), ref="dict", fields=fields)
-                    return Value()
-                if recv.ref == "list" and args and node.func.attr in {"append", "extend"}:
-                    other = args[0]
-                    if node.func.attr == "append":
-                        other = replace(other, items=(other,))
-                    self.env[owner] = self.concatenate(recv, other)
-                    return Value()
-            return rules.call(self, node, name, recv, args, kw)
+            if len(arg_variants) == 1:
+                return self._invoke_call(node, name, recv, callee, arg_variants[0], kw)
+            initial = self.env
+            returns: list[Value] = []
+            paths: list[dict[str, Value]] = []
+            for call_args in arg_variants:
+                self.env = initial.copy()
+                try:
+                    returns.append(self._invoke_call(node, name, recv, callee, call_args, kw, possible=True))
+                except DeferredCall:
+                    self.deferred = True
+                    continue
+                paths.append(self.env)
+            self.merge_paths(initial, paths)
+            if not returns:
+                raise DeferredCall
+            result = returns[0]
+            for alternative in returns[1:]:
+                result = joined(result, alternative)
+            return result
         if isinstance(node, (ast.List, ast.Set, ast.Tuple)):
-            items = tuple(self.value(e) for e in node.elts)
-            return replace(combine(*items), ref=type(node).__name__.lower(), items=items)
+            ref = type(node).__name__.lower()
+            ordered = ref in {"list", "tuple"}
+            elts = [self.value(e) for e in node.elts]
+            items: list[Value] = []
+            prefix: list[Value] = []
+            exact = True
+            prefix_open = ordered
+            overflow = False
+            for elt_node, elt in zip(node.elts, elts):
+                if isinstance(elt_node, ast.Starred):
+                    can_expand = not elt.unknown_length and (
+                        (elt.ref in {"list", "tuple"} and (bool(elt.items) or not elt.marks))
+                        or (elt.ref == "set" and (not ordered or len(elt.items) <= 1) and not elt.marks)
+                    )
+                    if can_expand:
+                        if exact and len(items) + len(elt.items) > 512:
+                            overflow = True
+                            exact = False
+                            if prefix_open:
+                                prefix.extend(elt.items[: max(0, 16 - len(prefix))])
+                                prefix_open = False
+                        elif exact:
+                            items.extend(elt.items)
+                            if prefix_open:
+                                prefix.extend(elt.items[: max(0, 512 - len(prefix))])
+                    else:
+                        if exact:
+                            exact = False
+                        if prefix_open:
+                            if elt.ref in {"list", "tuple"}:
+                                elt_prefix = elt.prefix_items if elt.unknown_length else elt.items
+                                prefix.extend(elt_prefix[: max(0, 512 - len(prefix))])
+                            prefix_open = False
+                else:
+                    if exact and len(items) + 1 > 512:
+                        overflow = True
+                        exact = False
+                        prefix_open = False
+                    elif exact:
+                        items.append(elt)
+                        if prefix_open and len(prefix) < 512:
+                            prefix.append(elt)
+            if overflow:
+                self.engine.boundary("budget_exceeded", self.mod.path, "Sequence summary exceeds 512 elements.")
+                self.engine.result.status = "partial"
+                return replace(
+                    combine(*elts),
+                    ref=ref,
+                    prefix_items=tuple(prefix[:16]) if ordered else (),
+                    unknown_length=True,
+                )
+            if not exact:
+                return replace(
+                    combine(*elts),
+                    ref=ref,
+                    prefix_items=tuple(prefix[:512]) if ordered else (),
+                    unknown_length=True,
+                )
+            return replace(combine(*elts), ref=ref, items=tuple(items))
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
             outer = self.env
             self.env = outer.copy()
@@ -923,10 +1029,10 @@ class Frame:
                         self.value(bound)
                 return combine(val).through(self.step(node, "transform", "slice"))
             if isinstance(node.slice, ast.Slice) and val.ref in {"list", "tuple"}:
-                if not val.items and (val.marks or val.prefix_items):
-                    return combine(val).through(self.step(node, "transform", "slice"))
                 bounds = (node.slice.lower, node.slice.upper, node.slice.step)
                 indices = [self.value(b).constant if b is not None else None for b in bounds]
+                if val.unknown_length or (not val.items and (val.marks or val.prefix_items)):
+                    return combine(val).through(self.step(node, "transform", "slice"))
                 if all(b is None or isinstance(i, int) or isinstance(b, ast.Constant) and b.value is None
                        for b, i in zip(bounds, indices)) and indices[2] != 0:
                     sliced = val.items[slice(*indices)]
@@ -943,9 +1049,9 @@ class Frame:
                     return replace(combine(val), choices=options)
                 if len(options) > 8:
                     return replace(combine(val), unresolved_callable=True)
-            if isinstance(key, int) and -len(val.items) <= key < len(val.items):
+            if isinstance(key, int) and val.ref != "set" and not val.unknown_length and -len(val.items) <= key < len(val.items):
                 return val.items[key]
-            if isinstance(key, int) and not val.items and 0 <= key < len(val.prefix_items):
+            if isinstance(key, int) and val.ref in {"list", "tuple"} and val.unknown_length and 0 <= key < len(val.prefix_items):
                 return val.prefix_items[key]
             return combine(val)
         if isinstance(node, ast.BinOp):
@@ -969,7 +1075,7 @@ class Frame:
             if left.constant is not None and right.constant is not None and isinstance(node.ops[0], (ast.Eq, ast.NotEq)):
                 return Value(constant=(left.constant == right.constant) == isinstance(node.ops[0], ast.Eq))
             if left.constant is not None and right.ref in {"list", "tuple", "set"} and isinstance(node.ops[0], (ast.In, ast.NotIn)):
-                if (right.items or (not right.prefix_items and not right.marks)) and all(item.constant is not None for item in right.items):
+                if not right.unknown_length and (right.items or not right.marks) and all(item.constant is not None for item in right.items):
                     member = any(left.constant == item.constant for item in right.items)
                     return Value(constant=member == isinstance(node.ops[0], ast.In))
             return Value()

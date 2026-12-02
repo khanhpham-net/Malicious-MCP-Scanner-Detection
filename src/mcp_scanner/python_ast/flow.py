@@ -28,6 +28,7 @@ class Value:
     choices: tuple[Value, ...] = ()
     items: tuple[Value, ...] = ()
     prefix_items: tuple[Value, ...] = ()
+    unknown_length: bool = False
     fields: dict[str, Value] = field(default_factory=dict)
 
     def mark(self, name: str, step: TraceStep) -> Value:
@@ -104,14 +105,17 @@ def joined(left: Value, right: Value) -> Value:
             alternatives = tuple(dict.fromkeys((*options_left, *options_right)))
             if len(alternatives) <= 8 and all(len(option) <= 4096 for option in alternatives):
                 result.string_options = alternatives
-    if left.items and len(left.items) == len(right.items):
-        result.items = tuple(joined(a, b) for a, b in zip(left.items, right.items))
-    else:
-        left_p = left.items or left.prefix_items
-        right_p = right.items or right.prefix_items
-        if left_p and right_p:
-            common = min(len(left_p), len(right_p))
-            result.prefix_items = tuple(joined(a, b) for a, b in zip(left_p[:common], right_p[:common]))
+    if result.ref in {"list", "tuple", "set"}:
+        if not left.unknown_length and not right.unknown_length and len(left.items) == len(right.items):
+            result.items = tuple(joined(a, b) for a, b in zip(left.items, right.items))
+        else:
+            result.unknown_length = True
+            if result.ref in {"list", "tuple"}:
+                left_p = left.prefix_items if left.unknown_length else left.items
+                right_p = right.prefix_items if right.unknown_length else right.items
+                if left_p and right_p:
+                    common = min(len(left_p), len(right_p))
+                    result.prefix_items = tuple(joined(a, b) for a, b in zip(left_p[:common], right_p[:common]))
     if left.fields or right.fields:
         result.fields = {k: joined(left.fields.get(k, Value()), right.fields.get(k, Value()))
                          for k in left.fields.keys() | right.fields.keys()}

@@ -400,6 +400,9 @@ def plain_output(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
 
 
 _P_ENABLED_SCOPE = "Scope: static M/C/S/P/exec/supply-chain inspected (runtime-only behavior not executed)."
+_P_UNMEASURED_SCOPE = (
+    "Scope: static M/C/S/exec/supply-chain inspected (prompt poisoning P unmeasured; runtime not evaluated)."
+)
 _P_DISABLED_SCOPE = (
     "Scope: static M/C/S/exec/supply-chain only (prompt poisoning P disabled; runtime not evaluated)."
 )
@@ -409,8 +412,15 @@ _P_DISABLED_SCOPE = (
 def test_clean_scan_summary_scope(plain_output: bool, p_enabled: bool) -> None:
     output = StringIO()
     with TemporaryDirectory() as tmp:
-        (Path(tmp) / "package.json").write_text('{"name": "clean"}\n', encoding="utf-8")
-        args = ["scan", tmp, "--no-semgrep", "--no-python-ast", "--no-sca"]
+        (Path(tmp) / "server.py").write_text(
+            "from mcp.server.fastmcp import FastMCP\n"
+            "mcp = FastMCP('clean')\n"
+            "@mcp.tool()\n"
+            "def ping() -> str:\n"
+            "    return 'pong'\n",
+            encoding="utf-8",
+        )
+        args = ["scan", tmp, "--no-semgrep", "--no-sca"]
         if plain_output:
             args.append("--no-color")
         if not p_enabled:
@@ -435,6 +445,36 @@ def test_clean_scan_summary_scope_uses_coverage(plain_output: bool) -> None:
     output = StringIO()
     render_scan_summary(report, stream=output, no_color=plain_output, show_banner=False)
     assert _P_ENABLED_SCOPE in output.getvalue()
+
+
+def test_clean_scan_summary_scope_unmeasured(plain_output: bool) -> None:
+    output = StringIO()
+    with TemporaryDirectory() as tmp:
+        (Path(tmp) / "package.json").write_text('{"name": "clean"}\n', encoding="utf-8")
+        args = ["scan", tmp, "--no-semgrep", "--no-python-ast", "--no-sca"]
+        if plain_output:
+            args.append("--no-color")
+        with redirect_stdout(output):
+            assert mac_main(args) == 0
+
+    scope_lines = [line.strip() for line in output.getvalue().splitlines() if "Scope:" in line]
+    assert scope_lines == [_P_UNMEASURED_SCOPE]
+
+    js_unmeasured_report = ScanReport(
+        input_provenance=InputProvenance("demo", "local_directory", "js-only", "sha256:js"),
+        scan_status="complete",
+        policy_status="pass",
+        scanner=ScannerIdentity(
+            engines=[
+                {"name": "p_offline_relations", "status": "complete"},
+                {"name": "p_tool_description", "status": "skipped"},
+            ]
+        ),
+        coverage=CoverageInfo(surfaces={"p_tool_description": "unmeasured", "js_ts_code": "scanned"}),
+    )
+    render_buf = StringIO()
+    render_scan_summary(js_unmeasured_report, stream=render_buf, no_color=plain_output, show_banner=False)
+    assert _P_UNMEASURED_SCOPE in render_buf.getvalue()
 
 
 @pytest.fixture

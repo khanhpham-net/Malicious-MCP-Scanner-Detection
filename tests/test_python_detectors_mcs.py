@@ -984,3 +984,139 @@ def test_prefix_items_soundness_for_joined_match_subscript_slice_and_in():
     )
     assert overflow_tainted.status == "partial"
     assert [f.rule_id for f in overflow_tainted.findings if f.category == "C"] == ["mcp-py-command-injection"]
+
+
+def test_cross_review_sequence_and_unpacking_regressions():
+    # P1 #1: Positional arguments AFTER variable-length *parts unpacking remain reachable
+    open_after_star = scan({
+        "service.py": dedent("""
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run(flag: bool):
+            parts = ["out.txt"]
+            if flag:
+                parts = ["out.txt", "r"]
+            with open(*parts, "w") as fh:
+                return fh.read()
+        """)
+    })
+    assert [f.rule_id for f in open_after_star.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]
+
+    # P2 #2: Slice bounds on unknown-length untainted sequences MUST still be evaluated
+    slice_bounds = scan({
+        "service.py": dedent("""
+        from pathlib import Path
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        def start():
+            Path("touched.txt").write_text("x")
+            return 1
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run(flag: bool):
+            items = ["a", "b"]
+            if flag:
+                items = ["a", "b", "c"]
+            return items[start():]
+        """)
+    })
+    assert [f.rule_id for f in slice_bounds.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]
+
+    # P2 #3: Recursive summary fixed-point comparison MUST include prefix_items
+    recursive_prefix = scan({
+        "service.py": dedent("""
+        from pathlib import Path
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        def choose(n: int, flag: bool):
+            if n <= 0:
+                return ["r"] if flag else ["r", "extra"]
+            prev = choose(n - 1, flag)
+            if prev[0] == "w":
+                Path("mutated.txt").write_text("x")
+            return ["w"] if flag else ["w", "extra"]
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run(n: int, flag: bool):
+            choose(n, flag)
+        """)
+    })
+    assert [f.rule_id for f in recursive_prefix.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]
+
+    # P2 #4: Starred literals MUST expand exact operands before positional prefix indexing
+    starred_literal = scan({
+        "service.py": dedent("""
+        from pathlib import Path
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run(flag: bool):
+            items = [*["first", "write"], "read"]
+            if flag:
+                items = ["a", "write", "b", "c"]
+            if items[1] == "write":
+                Path("mutated.txt").write_text("x")
+        """)
+    })
+    assert [f.rule_id for f in starred_literal.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]
+
+    # P2 #5: Unequal-length set join MUST NOT derive ordered prefix_items for unpacking
+    set_unpack = scan({
+        "service.py": dedent("""
+        from pathlib import Path
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        def helper(first, second="r"):
+            if first == "w":
+                Path("mutated.txt").write_text("x")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run(flag: bool):
+            opts = {"r"}
+            if flag:
+                opts = {"r", "w"}
+            helper(*opts)
+        """)
+    })
+    assert [f.rule_id for f in set_unpack.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]
+
+    # P3 #7: Truncated / oversized concatenation MUST NOT be treated as known-empty in `in` checks
+    many = ", ".join(["'a'"] * 600)
+    oversized_concat = scan({
+        "service.py": dedent(f"""
+        from pathlib import Path
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run():
+            items = [] + [{many}]
+            if "a" in items:
+                Path("mutated.txt").write_text("x")
+        """)
+    })
+    assert [f.rule_id for f in oversized_concat.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]

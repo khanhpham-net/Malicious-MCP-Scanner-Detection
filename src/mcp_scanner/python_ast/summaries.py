@@ -22,12 +22,13 @@ def value_key(value: Value, depth: int = 0):
     ))
     scalar = (type(value.constant).__name__, repr(value.constant))
     if depth >= 4:
-        return scalar, value.ref, sources
+        return scalar, value.ref, sources, value.unknown_length
     nested = depth + 1
     return (
         scalar, value.ref, sources, value.text_kind, value.shell_word, value.temporary_path,
-        value.self_created, value.string_options, value.unresolved_callable,
+        value.self_created, value.string_options, value.unresolved_callable, value.unknown_length,
         tuple(value_key(item, nested) for item in value.items[:32]),
+        tuple(value_key(item, nested) for item in value.prefix_items[:32]),
         tuple((key, value_key(v, nested)) for key, v in sorted(value.fields.items())[:32]),
         tuple(part if isinstance(part, str) else value_key(part, nested) for part in value.shell_parts),
         tuple(value_key(choice, nested) for choice in value.choices[:8]),

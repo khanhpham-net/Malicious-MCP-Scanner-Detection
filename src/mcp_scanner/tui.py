@@ -719,15 +719,20 @@ def _severity_rich_tag(severity: str) -> str:
 
 
 def _clean_scope_line(report: ScanReport) -> str:
-    p_enabled = any(
-        engine.get("name", "").startswith("p_") and engine.get("status") != "skipped"
+    p_surface_states = [
+        status for surface, status in report.coverage.surfaces.items() if surface.startswith("p_")
+    ]
+    p_surface_engines = [
+        engine
         for engine in report.scanner.engines
-    ) or any(
-        surface.startswith("p_") and status != "skipped"
-        for surface, status in report.coverage.surfaces.items()
-    )
-    if p_enabled:
+        if engine.get("name", "").startswith("p_") and engine.get("name") != "p_offline_relations"
+    ]
+    if any(status in {"scanned", "none_found", "partial"} for status in p_surface_states) or any(
+        engine.get("status") in {"complete", "partial"} for engine in p_surface_engines
+    ):
         return "Scope: static M/C/S/P/exec/supply-chain inspected (runtime-only behavior not executed)."
+    if any(status in {"unmeasured", "failed"} for status in p_surface_states):
+        return "Scope: static M/C/S/exec/supply-chain inspected (prompt poisoning P unmeasured; runtime not evaluated)."
     return "Scope: static M/C/S/exec/supply-chain only (prompt poisoning P disabled; runtime not evaluated)."
 
 
