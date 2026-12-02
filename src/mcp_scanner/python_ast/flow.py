@@ -16,6 +16,7 @@ _ITERABLE_REFS = ORDERED_SEQUENCE_REFS | {"set"}
 @dataclass
 class Value:
     constant: Any = None
+    is_none: bool = False
     ref: str = ""
     marks: dict[str, tuple[TraceStep, ...]] = field(default_factory=dict)
     suffix_marks: dict[str, tuple[TraceStep, ...]] = field(default_factory=dict)
@@ -69,6 +70,9 @@ class Value:
         if guarded is not None:
             marks.setdefault("input", guarded)
         return replace(self, marks=marks, shell_word=False)
+
+
+ABSENT_VALUE = Value()
 
 
 def combine(*values: Value) -> Value:
@@ -155,6 +159,7 @@ def joined(
     elif left.ref in ORDERED_SEQUENCE_REFS and right.ref in ORDERED_SEQUENCE_REFS:
         ref = "sequence"
     constant = left.constant if left.constant == right.constant else None
+    is_none = left.is_none and right.is_none
     string_options: tuple[str, ...] = ()
     if constant is None:
         options_left = (left.constant,) if isinstance(left.constant, str) else left.string_options
@@ -163,6 +168,21 @@ def joined(
             alternatives = tuple(dict.fromkeys((*options_left, *options_right)))
             if len(alternatives) <= 8 and all(len(option) <= 4096 for option in alternatives):
                 string_options = alternatives
+
+    shell_parts: tuple[str | Value, ...] = ()
+    if left.shell_parts and len(left.shell_parts) == len(right.shell_parts):
+        merged_parts: list[str | Value] = []
+        compatible_parts = True
+        for lp, rp in zip(left.shell_parts, right.shell_parts):
+            if isinstance(lp, str) and isinstance(rp, str) and lp == rp:
+                merged_parts.append(lp)
+            elif isinstance(lp, Value) and isinstance(rp, Value):
+                merged_parts.append(joined(lp, rp, _seen, _reuse))
+            else:
+                compatible_parts = False
+                break
+        if compatible_parts:
+            shell_parts = tuple(merged_parts)
 
     bound_to = (
         joined(left.bound_to, right.bound_to, _seen, _reuse)
@@ -214,7 +234,7 @@ def joined(
 
     fields = (
         {
-            k: joined(left.fields.get(k, Value()), right.fields.get(k, Value()), _seen, _reuse)
+            k: joined(left.fields.get(k, ABSENT_VALUE), right.fields.get(k, ABSENT_VALUE), _seen, _reuse)
             for k in left.fields.keys() | right.fields.keys()
         }
         if left.fields or right.fields
@@ -222,6 +242,7 @@ def joined(
     )
 
     result.constant = constant
+    result.is_none = is_none
     result.ref = ref
     result.marks = marks
     result.suffix_marks = suffix_marks
@@ -230,7 +251,7 @@ def joined(
     result.string_options = string_options
     result.text_kind = text_kind
     result.shell_word = shell_word
-    result.shell_parts = ()
+    result.shell_parts = shell_parts
     result.unresolved_callable = unresolved_callable
     result.bound_to = bound_to
     result.super_after = super_after

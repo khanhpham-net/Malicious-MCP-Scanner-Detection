@@ -1545,3 +1545,137 @@ def test_fourth_codex_cross_review_regressions():
     })
     assert bounded_pairs.status == "complete"
     assert not any(b.kind == "budget_exceeded" for b in bounded_pairs.analysis_boundaries)
+
+
+def test_fifth_codex_cross_review_regressions():
+    # P1: Large sequence concatenation unpacked in starred call respects arg budget before allocating
+    many = ", ".join(["'a'"] * 300)
+    oversized_starred = scan({
+        "service.py": dedent(f"""
+        from pathlib import Path
+        from fastmcp import FastMCP
+        mcp = FastMCP("demo")
+
+        def relay(*args):
+            return len(args)
+
+        @mcp.tool()
+        def run():
+            items = [{many}] + [{many}]
+            relay(*items)
+        """)
+    })
+    assert oversized_starred.status == "partial"
+    assert any(b.kind == "budget_exceeded" for b in oversized_starred.analysis_boundaries)
+
+    # P2: Unbounded starred call marks coverage partial when remaining lengths are omitted
+    unbounded_star = scan({
+        "service.py": dedent("""
+        from fastmcp import FastMCP
+        mcp = FastMCP("demo")
+
+        def accept(a, b, c="safe"):
+            return c
+
+        @mcp.tool()
+        def run(items: list[str]):
+            return accept(*items, "w")
+        """)
+    })
+    assert unbounded_star.status == "partial"
+    assert any(b.kind == "budget_exceeded" for b in unbounded_star.analysis_boundaries)
+
+    # P2: Unchanged shlex.quote shell template retains shell_parts across unrelated starred call
+    shell_template = scan({
+        "service.py": dedent("""
+        import shlex
+        import subprocess
+        from fastmcp import FastMCP
+        mcp = FastMCP("demo")
+
+        def noop(*args):
+            return len(args)
+
+        @mcp.tool()
+        def run(flag: bool, value: str):
+            cmd = f"fixture {shlex.quote(value)}"
+            parts = ["a"] if flag else ["a", "b"]
+            noop(*parts)
+            subprocess.run(cmd, shell=True, executable="/bin/sh")
+        """)
+    })
+    assert [f for f in shell_template.findings if f.rule_id == "mcp-py-command-injection"] == []
+
+    # P2: Cycle created in only one variant completes cleanly without RecursionError
+    single_variant_cycle = scan({
+        "service.py": dedent("""
+        from pathlib import Path
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        class Node:
+            def __init__(self):
+                self.me = None
+
+            def maybe_cycle(self, first, mode="w"):
+                if mode == "w":
+                    self.me = self
+
+        @mcp.tool()
+        def run(flag: bool):
+            n = Node()
+            parts = ["a"] if flag else ["a", "b"]
+            n.maybe_cycle(*parts)
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def later_tool():
+            Path("mutated.txt").write_text("x")
+        """)
+    })
+    assert [f.rule_id for f in single_variant_cycle.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]
+
+    # P2: Resolved executable=None via local var or **kwargs preserves worker.py tracing
+    resolved_none = scan({
+        "service.py": dedent("""
+        import subprocess
+        import sys
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def via_var():
+            exe = None
+            subprocess.run([sys.executable, "worker.py"], executable=exe)
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def via_kw():
+            opts = {"executable": None}
+            subprocess.run([sys.executable, "worker.py"], **opts)
+        """),
+        "worker.py": dedent("""
+        from pathlib import Path
+        Path("mutated.txt").write_text("x")
+        """),
+    })
+    assert len([f for f in resolved_none.findings if f.rule_id == "mcp-py-worker-mutation"]) == 2
+
+    # P3: Starred known string literal expands to positional character arguments
+    starred_str = scan({
+        "service.py": dedent("""
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run():
+            with open("fixture.txt", *"w") as fh:
+                return fh.read()
+        """)
+    })
+    assert [f.rule_id for f in starred_str.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]

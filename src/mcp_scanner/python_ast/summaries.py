@@ -27,10 +27,10 @@ def value_key(value: Value, depth: int = 0):
     suffix_sources = _mark_sources(value.suffix_marks)
     scalar = (type(value.constant).__name__, repr(value.constant))
     if depth >= 4:
-        return scalar, value.ref, sources, suffix_sources, value.unknown_length, value.min_length, value.max_length
+        return scalar, value.ref, sources, suffix_sources, value.is_none, value.unknown_length, value.min_length, value.max_length
     nested = depth + 1
     return (
-        scalar, value.ref, sources, suffix_sources, value.text_kind, value.shell_word, value.temporary_path,
+        scalar, value.ref, sources, suffix_sources, value.is_none, value.text_kind, value.shell_word, value.temporary_path,
         value.self_created, value.string_options, value.unresolved_callable,
         value.unknown_length, value.min_length, value.max_length,
         tuple(value_key(item, nested) for item in value.items[:32]),

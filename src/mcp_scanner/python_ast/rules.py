@@ -185,9 +185,13 @@ def process(frame, node, name, args, kw):
         if not command.unknown_length
         else (command.prefix_items if command.ref in ORDERED_SEQUENCE_REFS else ())
     )
-    default_executable = "executable" not in kw or any(
-        option.arg == "executable" and isinstance(option.value, ast.Constant) and option.value.value is None
-        for option in node.keywords
+    default_executable = (
+        "executable" not in kw
+        or kw["executable"].is_none
+        or any(
+            option.arg == "executable" and isinstance(option.value, ast.Constant) and option.value.value is None
+            for option in node.keywords
+        )
     )
     if shell:
         if posix_shell:

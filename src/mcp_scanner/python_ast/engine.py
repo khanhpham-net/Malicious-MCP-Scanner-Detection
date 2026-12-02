@@ -10,7 +10,17 @@ from dataclasses import dataclass, field, replace
 from ..models import (AnalysisBoundary, Finding, RedactedEvidence, TraceStep,
                       make_finding_id, make_root_cause_group_id)
 from . import rules
-from .flow import ORDERED_SEQUENCE_REFS, Value, combine, joined, length_bounds, within_temporary_path
+from .flow import (
+    ABSENT_VALUE,
+    ORDERED_SEQUENCE_REFS,
+    Value,
+    combine,
+    joined,
+    length_bounds,
+    within_temporary_path,
+)
+
+_MAX_STARRED_EXTRA = 32
 from .index import Module, Registration, dotted, literal, location
 from .patterns import match_pattern, pattern_constants
 from .shell_words import safe_word_regex, shell_fragments
@@ -532,7 +542,7 @@ class Frame:
         for branch in continuing[1:]:
             seen: dict[tuple[int, int], Value] = {}
             for key in initial.keys() | branch.keys():
-                initial[key] = joined(initial.get(key, Value()), branch.get(key, Value()), seen)
+                initial[key] = joined(initial.get(key, ABSENT_VALUE), branch.get(key, ABSENT_VALUE), seen)
         return True
 
     def match(self, node):
@@ -794,7 +804,7 @@ class Frame:
         defaults = [*zip(reversed(params), reversed(fn.args.defaults)), *zip(fn.args.kwonlyargs, fn.args.kw_defaults)]
         for param, default in defaults:
             if isinstance(default, ast.Constant):
-                env[param.arg] = Value(constant=default.value)
+                env[param.arg] = Value(constant=default.value, is_none=default.value is None)
         env.update({p.arg: a.through(step) for p, a in zip(params, args)})
         env.update({k: v.through(step) for k, v in kw.items() if k is not None})
         if fn.args.vararg:
@@ -869,6 +879,7 @@ class Frame:
             stack.extend(val.fields.values())
             stack.extend(val.items)
             stack.extend(val.prefix_items)
+            stack.extend(part for part in val.shell_parts if isinstance(part, Value))
             if val.bound_to is not None:
                 stack.append(val.bound_to)
             stack.extend(val.choices)
@@ -877,11 +888,22 @@ class Frame:
     def _expand_call_args(self, arg_nodes) -> list[list[Value]]:
         variants: list[list[Value]] = [[]]
         capped = False
+        max_call_args = max(64, len(arg_nodes) + 16)
         for arg in arg_nodes:
             value = self.value(arg)
             if not isinstance(arg, ast.Starred):
                 for variant in variants:
                     variant.append(value)
+                continue
+            if isinstance(value.constant, str):
+                chars = [Value(constant=ch, marks=value.marks) for ch in value.constant[:_MAX_STARRED_EXTRA]]
+                if len(value.constant) > _MAX_STARRED_EXTRA:
+                    capped = True
+                for variant in variants:
+                    remaining = max(0, max_call_args - len(variant))
+                    if len(chars) > remaining:
+                        capped = True
+                    variant.extend(chars[:remaining])
                 continue
             can_expand = not value.unknown_length and (
                 (value.ref in ORDERED_SEQUENCE_REFS and (bool(value.items) or not value.marks))
@@ -889,7 +911,10 @@ class Frame:
             )
             if can_expand:
                 for variant in variants:
-                    variant.extend(value.items)
+                    remaining = max(0, max_call_args - len(variant))
+                    if len(value.items) > remaining:
+                        capped = True
+                    variant.extend(value.items[:remaining])
                 continue
             if not value.unknown_length and value.ref == "set" and len(value.items) > 1:
                 el = value.items[0]
@@ -897,21 +922,25 @@ class Frame:
                     el = joined(el, item)
                 vmin, vmax = length_bounds(value)
                 if vmax is not None and vmin == vmax:
-                    repeat = vmax
-                    if repeat > 16:
+                    repeat = min(vmax, 16)
+                    if vmax > 16:
                         capped = True
-                        repeat = 16
                     for variant in variants:
-                        variant.extend([el] * repeat)
+                        remaining = max(0, max_call_args - len(variant))
+                        if repeat > remaining:
+                            capped = True
+                        variant.extend([el] * min(repeat, remaining))
                     continue
                 if len(value.items) > 3:
                     capped = True
                 counts = tuple(range(vmin, min(len(value.items), 3) + 1))
-                expanded = [
-                    [*variant, *([el] * count)]
-                    for variant in variants
-                    for count in counts
-                ]
+                expanded = []
+                for variant in variants:
+                    remaining = max(0, max_call_args - len(variant))
+                    for count in counts:
+                        if count > remaining:
+                            capped = True
+                        expanded.append([*variant, *([el] * min(count, remaining))])
                 if len(expanded) > 4:
                     capped = True
                     variants = [expanded[0], *expanded[1:-1][:2], expanded[-1]][:4]
@@ -925,21 +954,34 @@ class Frame:
                 tail = combine(value)
             vmin, vmax = length_bounds(value)
             p = len(prefix)
-            lo = max(0, vmin - p)
+            raw_lo = max(0, vmin - p)
+            if raw_lo > _MAX_STARRED_EXTRA:
+                capped = True
+            lo = min(raw_lo, _MAX_STARRED_EXTRA)
             if vmax is not None:
-                hi = max(lo, vmax - p)
+                raw_hi = max(raw_lo, vmax - p)
+                if raw_hi > _MAX_STARRED_EXTRA:
+                    capped = True
+                hi = min(raw_hi, _MAX_STARRED_EXTRA)
                 if hi - lo > 2:
                     capped = True
                     extra_counts = (lo, lo + 1, hi)
                 else:
                     extra_counts = tuple(range(lo, hi + 1))
             else:
-                extra_counts = (lo, lo + 1, lo + 2)
-            expanded = [
-                [*variant, *prefix, *([tail] * count)]
-                for variant in variants
-                for count in extra_counts
-            ]
+                capped = True
+                extra_counts = tuple(dict.fromkeys(min(lo + step, _MAX_STARRED_EXTRA) for step in (0, 1, 2)))
+            expanded = []
+            for variant in variants:
+                base_remaining = max(0, max_call_args - len(variant))
+                kept_prefix = prefix[:base_remaining]
+                if len(prefix) > base_remaining:
+                    capped = True
+                tail_remaining = max(0, base_remaining - len(kept_prefix))
+                for count in extra_counts:
+                    if count > tail_remaining:
+                        capped = True
+                    expanded.append([*variant, *kept_prefix, *([tail] * min(count, tail_remaining))])
             if len(expanded) > 4:
                 capped = True
                 variants = [expanded[0], *expanded[1:-1][:2], expanded[-1]][:4]
@@ -1003,7 +1045,7 @@ class Frame:
         if node is None:
             return Value()
         if isinstance(node, ast.Constant):
-            return Value(constant=node.value)
+            return Value(constant=node.value, is_none=node.value is None)
         if isinstance(node, ast.Name):
             val = self.env.get(node.id)
             if val is None:
@@ -1124,7 +1166,7 @@ class Frame:
                     else None
                 )
                 next_env = {
-                    k: joined(merged_env.get(k, Value()), paths[idx].get(k, Value()), seen, reuse)
+                    k: joined(merged_env.get(k, ABSENT_VALUE), paths[idx].get(k, ABSENT_VALUE), seen, reuse)
                     for k in merged_env.keys() | paths[idx].keys()
                 }
                 merged_ret = joined(merged_ret, returns[idx], seen, reuse)
