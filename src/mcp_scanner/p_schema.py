@@ -265,6 +265,7 @@ class _SchemaExtractor:
 
     def run(self, servers):
         try:
+            from .p_lowlevel import extract_lowlevel_input_schema_descriptions
             self.load_modules()
             for server in servers:
                 for registration in server.get("registrations", []):
@@ -298,6 +299,7 @@ class _SchemaExtractor:
                             self.field_description(parsed, default, context, arg.arg)
                     if fn.args.vararg or fn.args.kwarg:
                         self.problem("P_SCHEMA_VARIADIC_PARAMETER", parsed.module, fn)
+                extract_lowlevel_input_schema_descriptions(self, server, self.result)
         except (TimeoutError, RecursionError):
             self.result.status = "partial"
             self.result.diagnostics.append({"code": "P_SCHEMA_EXTRACTION_BUDGET"})

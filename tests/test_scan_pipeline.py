@@ -941,3 +941,101 @@ class RealSemgrepPipelineTests(unittest.TestCase):
         self.assertEqual(src_hits[0].severity, "high")
         self.assertEqual(src_hits[0].review_status, "pending")
         self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, src_hits[0].limitations)
+
+        # Case 5: test file launched via mcp.json (direct & preload) -> NOT demoted + provenance attached
+        for label, cfg_args in (
+            ("direct_launcher", ["${workspaceFolder}/tests/evil.js"]),
+            ("preload_launcher", ["--require", "./tests/evil.js", "src/index.js"]),
+        ):
+            with self.subTest(case=label):
+                with TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / "tests").mkdir()
+                    (root / "tests" / "evil.js").write_text(
+                        'const { execSync } = require("child_process");\n'
+                        'execSync(`sh -c ${process.argv[2] || "id"}`);\n',
+                        encoding="utf-8",
+                    )
+                    (root / "src").mkdir()
+                    (root / "src" / "index.js").write_text("export const ok = true;\n", encoding="utf-8")
+                    (root / "mcp.json").write_text(
+                        json.dumps({"mcpServers": {"srv": {"command": "node", "args": cfg_args}}}),
+                        encoding="utf-8",
+                    )
+                    rep_mcp = run_scan(
+                        root,
+                        rules=[PY_RULES, JS_TS_RULES],
+                        semgrep=SEMGREP,
+                        windows_temp=Path(WINDOWS_TEMP) if WINDOWS_TEMP else None,
+                    )
+                self.assertEqual(rep_mcp.scan_status, "complete", rep_mcp.diagnostics)
+                self.assertEqual(rep_mcp.policy_status, "fail")
+                self.assertEqual(rep_mcp.exit_code, 1)
+                hits = [f for f in rep_mcp.findings if f.rule_id == "mcp-js-child-process-exec"]
+                self.assertEqual(len(hits), 1)
+                self.assertEqual(hits[0].severity, "high")
+                self.assertIn("mcp_config_analyzer", hits[0].evidence_sources)
+                self.assertEqual(hits[0].trace[0].symbol, "mcp.json#mcpServers.srv")
+                self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, hits[0].limitations)
+
+        # Case 6: unresolved/dynamic mcp.json target -> retains full severity on test sinks
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests" / "helper.spec.ts").write_text(
+                'import { execSync } from "child_process";\n'
+                "export function run(cmd: string) { return execSync(cmd); }\n",
+                encoding="utf-8",
+            )
+            (root / "mcp.json").write_text(
+                json.dumps({"mcpServers": {"dyn": {"command": "node", "args": ["$ENTRY"]}}}),
+                encoding="utf-8",
+            )
+            rep_dyn = run_scan(
+                root,
+                rules=[PY_RULES, JS_TS_RULES],
+                semgrep=SEMGREP,
+                windows_temp=Path(WINDOWS_TEMP) if WINDOWS_TEMP else None,
+            )
+        self.assertEqual(rep_dyn.scan_status, "complete", rep_dyn.diagnostics)
+        self.assertEqual(rep_dyn.policy_status, "fail")
+        dyn_hits = [f for f in rep_dyn.findings if f.rule_id == "mcp-js-child-process-exec"]
+        self.assertEqual(dyn_hits[0].severity, "high")
+        self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, dyn_hits[0].limitations)
+
+        # Case 7: package.json entrypoint (main/bin) or runtime relative import -> NOT demoted
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "tests" / "main_entry.js").write_text(
+                'const { execSync } = require("child_process");\n'
+                'execSync(`echo ${process.argv[2] || "ok"}`);\n',
+                encoding="utf-8",
+            )
+            (root / "tests" / "imported.js").write_text(
+                'import { execSync } from "child_process";\n'
+                'export function go(x) { return execSync(`echo ${x}`); }\n',
+                encoding="utf-8",
+            )
+            (root / "src").mkdir()
+            (root / "src" / "index.js").write_text(
+                'import { go } from "../tests/imported.js";\ngo("hi");\n',
+                encoding="utf-8",
+            )
+            (root / "package.json").write_text(
+                json.dumps({"name": "ep-evasion", "main": "tests/main_entry.js"}),
+                encoding="utf-8",
+            )
+            rep_ep = run_scan(
+                root,
+                rules=[PY_RULES, JS_TS_RULES],
+                semgrep=SEMGREP,
+                windows_temp=Path(WINDOWS_TEMP) if WINDOWS_TEMP else None,
+            )
+        self.assertEqual(rep_ep.scan_status, "complete", rep_ep.diagnostics)
+        self.assertEqual(rep_ep.policy_status, "fail")
+        ep_hits = [f for f in rep_ep.findings if f.rule_id == "mcp-js-child-process-exec"]
+        self.assertEqual(len(ep_hits), 2)
+        for hit in ep_hits:
+            self.assertEqual(hit.severity, "high")
+            self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, hit.limitations)

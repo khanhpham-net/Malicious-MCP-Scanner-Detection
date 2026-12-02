@@ -80,9 +80,13 @@ def analyze_python_snapshot(inventory: PythonInventory, *, server_id: str,
         by_instance = {}
         for registration in index.registrations:
             by_instance.setdefault(registration.instance, []).append(registration)
+        list_handlers_by_instance = {}
+        for lh in index.list_handlers:
+            list_handlers_by_instance.setdefault(lh.instance, []).append(lh)
         for instance, (mod, framework, name) in index.instances.items():
             tick()
             registrations = by_instance.get(instance, ())
+            inst_list_handlers = list_handlers_by_instance.get(instance, ())
             record = {"server_id": ids[instance], "name": name, "framework": framework,
                       "language": "python", "path": mod.path, "registrations": []}
             if instance in index.unverified_instances:
@@ -112,6 +116,17 @@ def analyze_python_snapshot(inventory: PythonInventory, *, server_id: str,
                 if reg.lowlevel_dispatcher:
                     reg_dict["lowlevel_dispatcher"] = True
                 record["registrations"].append(reg_dict)
+            if inst_list_handlers:
+                record["list_handlers"] = [
+                    {
+                        "kind": lh.kind,
+                        "decorator": lh.decorator_attr,
+                        "handler": lh.function.name,
+                        "declaration_span": location(lh.module.path, lh.declaration).to_dict(),
+                        "handler_span": location(lh.handler_module.path, lh.function).to_dict(),
+                    }
+                    for lh in inst_list_handlers
+                ]
             result.discovered_servers.append(record)
         result.frameworks = sorted({framework for _, framework, _ in index.instances.values()})
         for filename, line in index.unresolved:

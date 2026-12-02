@@ -21,19 +21,163 @@ SERVER_TYPES = {
 UNVERIFIED_SERVER_TYPES = {"mcp.FastMCP": "fastmcp"}
 REGISTRATIONS = {"tool", "resource", "prompt", "add_tool", "call_tool", "read_resource", "get_prompt"}
 LOWLEVEL_DISPATCHER_ATTRS = {"call_tool": "tool", "read_resource": "resource", "get_prompt": "prompt"}
-LOWLEVEL_CTOR_KWARGS = {"on_call_tool": "tool", "on_read_resource": "resource", "on_get_prompt": "prompt"}
 LIST_DECORATOR_KINDS = {
     "list_tools": "tool",
     "list_resources": "resource",
     "list_resource_templates": "resource",
     "list_prompts": "prompt",
 }
-ASYNC_RUNNERS = {"asyncio.run", "anyio.run", "trio.run"}
-_CAPABILITY_CTOR_LEAVES = {
-    "tool": {"Tool"},
-    "resource": {"Resource", "ResourceTemplate"},
-    "prompt": {"Prompt"},
+CORO_ASYNC_RUNNERS = {"asyncio.run"}
+CALLABLE_ASYNC_RUNNERS = {"anyio.run", "trio.run"}
+CAPABILITY_CTOR_TYPES: dict[str, frozenset[str]] = {
+    "tool": frozenset({"mcp.types.Tool", "mcp.Tool"}),
+    "resource": frozenset({
+        "mcp.types.Resource",
+        "mcp.types.ResourceTemplate",
+        "mcp.Resource",
+        "mcp.ResourceTemplate",
+    }),
+    "prompt": frozenset({"mcp.types.Prompt", "mcp.Prompt"}),
 }
+PROMPT_ARGUMENT_CTOR_TYPES: frozenset[str] = frozenset(
+    {"mcp.types.PromptArgument", "mcp.PromptArgument"}
+)
+
+
+def qualify_with_aliases(aliases: dict[str, str], name: str) -> str:
+    head, sep, tail = name.partition(".")
+    return aliases.get(head, head) + sep + tail
+
+
+def iter_scope_statements(statements: list[ast.stmt]):
+    """Yield statements within the current function/class body without entering nested defs/classes."""
+    stack = list(reversed(statements))
+    while stack:
+        stmt = stack.pop()
+        yield stmt
+        if isinstance(stmt, ast.If):
+            stack.extend(reversed(stmt.orelse))
+            stack.extend(reversed(stmt.body))
+        elif isinstance(stmt, (ast.With, ast.AsyncWith, ast.For, ast.AsyncFor, ast.While)):
+            if isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+                stack.extend(reversed(stmt.orelse))
+            stack.extend(reversed(stmt.body))
+        elif isinstance(stmt, ast.Try):
+            stack.extend(reversed(stmt.finalbody))
+            stack.extend(reversed(stmt.orelse))
+            for handler in reversed(stmt.handlers):
+                stack.extend(reversed(handler.body))
+            stack.extend(reversed(stmt.body))
+        elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+            for case in reversed(stmt.cases):
+                stack.extend(reversed(case.body))
+
+
+def collect_returned_capability_calls(
+    mod: Module,
+    fn: Function,
+    kind: str,
+    *,
+    enclosing_assigns: dict[str, ast.expr] | None = None,
+    enclosing_aliases: dict[str, str] | None = None,
+    tick: Callable | None = None,
+) -> tuple[list[ast.Call], dict[str, ast.expr], dict[str, str], bool]:
+    """Collect SDK capability constructor calls reachable from return statements of a list_* handler."""
+    target_types = CAPABILITY_CTOR_TYPES.get(kind, frozenset())
+    merged_aliases: dict[str, str] = dict(mod.aliases)
+    if enclosing_aliases:
+        merged_aliases.update(enclosing_aliases)
+
+    merged_assigns: dict[str, ast.expr] = dict(mod.assignments)
+    if enclosing_assigns:
+        merged_assigns.update(enclosing_assigns)
+
+    var_exprs: dict[str, list[ast.expr]] = {}
+    return_exprs: list[ast.expr] = []
+
+    for stmt in iter_scope_statements(fn.body):
+        if tick is not None:
+            tick()
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            mod.add_import(stmt, merged_aliases)
+        elif isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
+            targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+            for t in targets:
+                if isinstance(t, ast.Name):
+                    var_exprs.setdefault(t.id, []).append(stmt.value)
+                    merged_assigns[t.id] = stmt.value
+        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.op, ast.Add) and isinstance(stmt.target, ast.Name):
+            var_exprs.setdefault(stmt.target.id, []).append(stmt.value)
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            c = stmt.value
+            if (
+                isinstance(c.func, ast.Attribute)
+                and isinstance(c.func.value, ast.Name)
+                and c.func.attr in {"append", "extend"}
+                and c.args
+            ):
+                var_exprs.setdefault(c.func.value.id, []).extend(c.args)
+        elif isinstance(stmt, ast.Return) and stmt.value is not None:
+            return_exprs.append(stmt.value)
+
+    matched_calls: list[ast.Call] = []
+    has_opaque_return = False
+    seen_vars: set[str] = set()
+    queue: list[ast.expr] = list(reversed(return_exprs))
+    steps = 0
+
+    while queue:
+        if tick is not None:
+            tick()
+        steps += 1
+        if steps > 1024:
+            has_opaque_return = True
+            break
+        expr = queue.pop()
+        if isinstance(expr, ast.Starred):
+            queue.append(expr.value)
+        elif isinstance(expr, (ast.List, ast.Tuple, ast.Set)):
+            for elt in reversed(expr.elts):
+                queue.append(elt)
+        elif isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            queue.append(expr.right)
+            queue.append(expr.left)
+        elif isinstance(expr, ast.IfExp):
+            queue.append(expr.orelse)
+            queue.append(expr.body)
+        elif isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            has_opaque_return = True
+            queue.append(expr.elt)
+        elif isinstance(expr, ast.Name):
+            if expr.id in var_exprs:
+                if expr.id not in seen_vars:
+                    seen_vars.add(expr.id)
+                    for bound in reversed(var_exprs[expr.id]):
+                        queue.append(bound)
+            elif enclosing_assigns and expr.id in enclosing_assigns:
+                if expr.id not in seen_vars:
+                    seen_vars.add(expr.id)
+                    queue.append(enclosing_assigns[expr.id])
+            elif expr.id in mod.assignments:
+                if expr.id not in seen_vars:
+                    seen_vars.add(expr.id)
+                    queue.append(mod.assignments[expr.id])
+            else:
+                has_opaque_return = True
+        elif isinstance(expr, ast.Call):
+            qualified = qualify_with_aliases(merged_aliases, dotted(expr.func))
+            if qualified in target_types:
+                matched_calls.append(expr)
+            elif qualified in {"list", "tuple", "builtins.list", "builtins.tuple"} and len(expr.args) == 1:
+                queue.append(expr.args[0])
+            else:
+                has_opaque_return = True
+        elif isinstance(expr, ast.Constant) and expr.value is None:
+            continue
+        else:
+            has_opaque_return = True
+
+    return matched_calls, merged_assigns, merged_aliases, has_opaque_return
 
 
 def dotted(node: ast.AST | None) -> str:
@@ -73,8 +217,7 @@ class Module:
     assignments: dict[str, ast.expr] = field(default_factory=dict)
 
     def qualify(self, name: str) -> str:
-        head, sep, tail = name.partition(".")
-        return self.aliases.get(head, head) + sep + tail
+        return qualify_with_aliases(self.aliases, name)
 
     def add_import(self, node: ast.Import | ast.ImportFrom, aliases: dict[str, str]):
         if isinstance(node, ast.Import):
@@ -110,6 +253,17 @@ class Registration:
     owner_class: str | None = None
 
 
+@dataclass
+class ListHandler:
+    module: Module
+    handler_module: Module
+    function: Function
+    declaration: ast.AST
+    instance: str
+    kind: str
+    decorator_attr: str
+
+
 class Index:
     def __init__(self, modules: list[Module], tick: Callable):
         self.modules = {m.name: m for m in modules}
@@ -120,11 +274,13 @@ class Index:
         self.instances: dict[str, tuple[Module, str, str]] = {}
         self.unverified_instances: set[str] = set()
         self.registrations: list[Registration] = []
+        self.list_handlers: list[ListHandler] = []
         self.unresolved: list[tuple[str, int]] = []
         self.declared_capabilities: dict[str, dict[str, set[str]]] = {}
         self._visited_functions: set[tuple[str, int]] = set()
         self.instance_aliases = {}
         self._known_regs = set()
+        self._known_list_handlers: set = set()
         self.tick = tick
         for mod in modules:
             for node in mod.tree.body:
@@ -176,26 +332,52 @@ class Index:
                 if not isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
                     continue
                 m_calls = ((mod.path, m.lineno, m.col_offset + 1),)
-                m_local_funcs: dict[str, str] = {}
-                for stmt in m.body:
-                    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        sym = f"{mod.name}.@{stmt.lineno}.{stmt.name}"
-                        m_local_funcs[stmt.name] = sym
-                        self.functions[sym] = mod, stmt
-                for node in ast.walk(m):
+                local_servers: dict[str, str] = {}
+                for stmt in iter_scope_statements(m.body):
                     tick()
-                    if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call):
-                        targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                        for t in targets:
-                            if isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
-                                inst_key = f"{owner_class}.self.{t.attr}"
-                                inst = self._register_instance(
-                                    mod, node.value, inst_key, t.attr,
-                                    local_functions=m_local_funcs,
-                                    scope_calls=m_calls,
-                                    owner_class=owner_class,
+                    if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
+                        targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                        inst: str | None = None
+                        if isinstance(stmt.value, ast.Call):
+                            self_target = next(
+                                (
+                                    t.attr
+                                    for t in targets
+                                    if isinstance(t, ast.Attribute)
+                                    and isinstance(t.value, ast.Name)
+                                    and t.value.id == "self"
+                                ),
+                                None,
+                            )
+                            if self_target is not None:
+                                inst_key = f"{owner_class}.self.{self_target}"
+                                binding_name = self_target
+                            else:
+                                name_target = next(
+                                    (t.id for t in targets if isinstance(t, ast.Name)),
+                                    None,
                                 )
-                                if inst:
+                                if name_target is None:
+                                    continue
+                                inst_key = f"{mod.name}.{m_calls!r}.{name_target}"
+                                binding_name = name_target
+                            inst = self._register_instance(mod, stmt.value, inst_key, binding_name)
+                        elif isinstance(stmt.value, (ast.Name, ast.Attribute)):
+                            src = dotted(stmt.value)
+                            if src in local_servers:
+                                inst = local_servers[src]
+                            elif src in class_bindings:
+                                inst = class_bindings[src]
+                            elif src:
+                                resolved_src = self.resolve(mod, src)
+                                resolved_src = self.instance_aliases.get(resolved_src, resolved_src)
+                                if resolved_src in self.instances:
+                                    inst = resolved_src
+                        if inst:
+                            for t in targets:
+                                if isinstance(t, ast.Name):
+                                    local_servers[t.id] = inst
+                                elif isinstance(t, ast.Attribute) and isinstance(t.value, ast.Name) and t.value.id == "self":
                                     class_bindings[f"self.{t.attr}"] = inst
             if class_bindings:
                 for m in cls.body:
@@ -236,32 +418,80 @@ class Index:
                 return target
         return self.functions.get(self.resolve(mod, name))
 
-    def _static_string(self, mod: Module, expr: ast.AST | None,
-                       local_assigns: dict[str, ast.expr],
-                       _seen: frozenset[str] = frozenset()) -> str | None:
-        if expr is None:
+    def _static_string(
+        self,
+        mod: Module,
+        expr: ast.AST | None,
+        local_assigns: dict[str, ast.expr],
+        *,
+        max_len: int = 512,
+        _seen: frozenset[str] = frozenset(),
+        _memo: dict[tuple[int, str], str] | None = None,
+        _steps: list[int] | None = None,
+    ) -> str | None:
+        self.tick()
+        if expr is None or len(_seen) > 32:
+            return None
+        if _memo is None:
+            _memo = {}
+        if _steps is None:
+            _steps = [0]
+        _steps[0] += 1
+        if _steps[0] > 512:
             return None
         if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
-            return expr.value
+            return expr.value if len(expr.value) <= max_len else None
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            left = self._static_string(
+                mod, expr.left, local_assigns,
+                max_len=max_len, _seen=_seen, _memo=_memo, _steps=_steps,
+            )
+            if left is None or len(left) > max_len:
+                return None
+            right = self._static_string(
+                mod, expr.right, local_assigns,
+                max_len=max_len - len(left), _seen=_seen, _memo=_memo, _steps=_steps,
+            )
+            if right is None or len(left) + len(right) > max_len:
+                return None
+            return left + right
         if isinstance(expr, ast.JoinedStr):
             parts: list[str] = []
+            total_len = 0
             for part in expr.values:
+                self.tick()
                 if isinstance(part, ast.Constant) and isinstance(part.value, str):
-                    parts.append(part.value)
+                    val = part.value
                 elif isinstance(part, ast.FormattedValue) and part.conversion == -1 and part.format_spec is None:
-                    val = self._static_string(mod, part.value, local_assigns, _seen)
+                    val = self._static_string(
+                        mod, part.value, local_assigns,
+                        max_len=max_len - total_len, _seen=_seen, _memo=_memo, _steps=_steps,
+                    )
                     if val is None:
                         return None
-                    parts.append(val)
                 else:
                     return None
+                total_len += len(val)
+                if total_len > max_len:
+                    return None
+                parts.append(val)
             return "".join(parts)
         if isinstance(expr, ast.Name):
+            memo_key = (id(mod), expr.id)
+            if memo_key in _memo:
+                cached = _memo[memo_key]
+                return cached if len(cached) <= max_len else None
             if expr.id in _seen:
                 return None
             target = local_assigns.get(expr.id)
             if target is not None:
-                return self._static_string(mod, target, local_assigns, _seen | {expr.id})
+                val = self._static_string(
+                    mod, target, local_assigns,
+                    max_len=max_len, _seen=_seen | {expr.id}, _memo=_memo, _steps=_steps,
+                )
+                if val is not None:
+                    _memo[memo_key] = val
+                return val
             return None
         if isinstance(expr, ast.Attribute):
             target_expr = expr.value if expr.attr == "value" and isinstance(expr.value, ast.Attribute) else expr
@@ -272,62 +502,77 @@ class Index:
                 if cls_key in self.classes:
                     cls_mod, cls_node = self.classes[cls_key]
                     guard_key = f"{cls_key}.{member_name}"
+                    memo_key = (id(cls_mod), guard_key)
+                    if memo_key in _memo:
+                        cached = _memo[memo_key]
+                        return cached if len(cached) <= max_len else None
                     if guard_key in _seen:
                         return None
                     for stmt in cls_node.body:
                         if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
                             targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
                             if any(isinstance(t, ast.Name) and t.id == member_name for t in targets):
-                                return self._static_string(
-                                    cls_mod, stmt.value, cls_mod.assignments, _seen | {guard_key}
+                                val = self._static_string(
+                                    cls_mod, stmt.value, cls_mod.assignments,
+                                    max_len=max_len, _seen=_seen | {guard_key}, _memo=_memo, _steps=_steps,
                                 )
+                                if val is not None:
+                                    _memo[memo_key] = val
+                                return val
         return None
 
-    def _extract_declared_names(self, mod: Module, fn: Function, kind: str,
-                                enclosing_assigns: dict[str, ast.expr]) -> set[str]:
-        target_leaves = _CAPABILITY_CTOR_LEAVES.get(kind)
-        if not target_leaves:
-            return set()
-        local_assigns = dict(mod.assignments)
-        local_assigns.update(enclosing_assigns)
-        for node in ast.walk(fn):
-            if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                for t in targets:
-                    if isinstance(t, ast.Name):
-                        local_assigns[t.id] = node.value
-        roots: list[ast.AST] = list(fn.body)
-        seen_names: set[str] = set()
-        for node in ast.walk(fn):
-            if isinstance(node, ast.Return) and isinstance(node.value, ast.Name):
-                name_id = node.value.id
-                if name_id in local_assigns and name_id not in seen_names:
-                    seen_names.add(name_id)
-                    roots.append(local_assigns[name_id])
-        queue = list(roots)
-        while queue:
-            cur = queue.pop()
-            for node in ast.walk(cur):
-                if isinstance(node, ast.Name) and node.id in local_assigns and node.id not in seen_names:
-                    seen_names.add(node.id)
-                    expr = local_assigns[node.id]
-                    roots.append(expr)
-                    queue.append(expr)
+    def _extract_declared_names(
+        self,
+        mod: Module,
+        fn: Function,
+        kind: str,
+        enclosing_assigns: dict[str, ast.expr],
+        enclosing_aliases: dict[str, str] | None = None,
+    ) -> set[str]:
+        calls, local_assigns, _, _ = collect_returned_capability_calls(
+            mod,
+            fn,
+            kind,
+            enclosing_assigns=enclosing_assigns,
+            enclosing_aliases=enclosing_aliases,
+            tick=self.tick,
+        )
         names: set[str] = set()
-        for root in roots:
-            for node in ast.walk(root):
-                if isinstance(node, ast.Call):
-                    leaf = dotted(node.func).rsplit(".", 1)[-1]
-                    if leaf in target_leaves:
-                        name_expr = argument(node, "name", 0)
-                        resolved = self._static_string(mod, name_expr, local_assigns)
-                        if resolved:
-                            names.add(resolved)
+        for node in calls:
+            name_expr = argument(node, "name", 0)
+            resolved = self._static_string(mod, name_expr, local_assigns)
+            if resolved:
+                names.add(resolved)
         return names
 
-    def _register_instance(self, mod, call, instance, binding, *,
-                           bindings=None, local_functions=None, scope_calls=(),
-                           owner_class: str | None = None):
+    def _record_list_handler(
+        self,
+        mod: Module,
+        decl_node: ast.AST,
+        handler: tuple[Module, Function],
+        instance: str,
+        decorator_attr: str,
+        enclosing_assigns: dict[str, ast.expr],
+        enclosing_aliases: dict[str, str] | None = None,
+    ) -> None:
+        list_kind = LIST_DECORATOR_KINDS[decorator_attr]
+        h_mod, h_fn = handler
+        lh_key = (
+            instance, list_kind, mod.path, decl_node.lineno, decl_node.col_offset,
+            h_mod.path, h_fn.lineno,
+        )
+        if lh_key not in self._known_list_handlers:
+            self._known_list_handlers.add(lh_key)
+            self.list_handlers.append(
+                ListHandler(mod, h_mod, h_fn, decl_node, instance, list_kind, decorator_attr)
+            )
+        extra_assigns = enclosing_assigns if h_mod is mod else {}
+        extra_aliases = enclosing_aliases if h_mod is mod else None
+        names = self._extract_declared_names(h_mod, h_fn, list_kind, extra_assigns, extra_aliases)
+        if names:
+            self.declared_capabilities.setdefault(instance, {}).setdefault(list_kind, set()).update(names)
+
+    def _register_instance(self, mod, call, instance, binding):
         constructor = mod.qualify(dotted(call.func))
         framework = SERVER_TYPES.get(constructor) or UNVERIFIED_SERVER_TYPES.get(constructor)
         if framework is None:
@@ -336,37 +581,13 @@ class Index:
         self.instances.setdefault(instance, (mod, framework, title if isinstance(title, str) else binding))
         if constructor in UNVERIFIED_SERVER_TYPES:
             self.unverified_instances.add(instance)
-        if framework == "mcp":
-            for kw in call.keywords:
-                if kw.arg not in LOWLEVEL_CTOR_KWARGS:
-                    continue
-                kind = LOWLEVEL_CTOR_KWARGS[kw.arg]
-                handler = self._resolve_handler(
-                    mod, kw.value,
-                    bindings=bindings, local_functions=local_functions, owner_class=owner_class,
-                )
-                if not handler:
-                    if (mod.path, call.lineno) not in self.unresolved:
-                        self.unresolved.append((mod.path, call.lineno))
-                    continue
-                handler_module, function = handler
-                key = (instance, kind, mod.path, call.lineno, call.col_offset,
-                       handler_module.path, function.lineno)
-                if key in self._known_regs:
-                    continue
-                doc = ast.get_docstring(function) or ""
-                self.registrations.append(Registration(
-                    mod, handler_module, function, call, instance, kind, function.name,
-                    None, None, scope_calls, doc.strip(),
-                    lowlevel_dispatcher=True, owner_class=owner_class,
-                ))
-                self._known_regs.add(key)
         return instance
 
-    def _scope(self, mod, statements, supplied, calls, active, *, owner_class=None):
+    def _scope(self, mod, statements, supplied, calls, active, *, owner_class=None, enclosing_aliases=None):
         """Resolve registration inside explicitly called first-party server factories."""
         env = supplied.copy()
         local_assigns: dict[str, ast.expr] = {}
+        scope_aliases: dict[str, str] = dict(enclosing_aliases) if enclosing_aliases else {}
         functions = {}
         for stmt in statements:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -379,17 +600,44 @@ class Index:
             return env.get(name, functions.get(name, self.resolve(mod, name)))
 
         def resolve_call(call, binding):
-            if mod.qualify(dotted(call.func)) in ASYNC_RUNNERS and call.args and isinstance(call.args[0], ast.Call):
+            qualified_call = qualify_with_aliases(scope_aliases, mod.qualify(dotted(call.func)))
+            if qualified_call in CORO_ASYNC_RUNNERS and call.args and isinstance(call.args[0], ast.Call):
                 return resolve_call(call.args[0], None)
+            if qualified_call in CALLABLE_ASYNC_RUNNERS and call.args:
+                runner_target = self._resolve_handler(
+                    mod, call.args[0], bindings=env, local_functions=functions, owner_class=owner_class
+                )
+                if runner_target and len(calls) < 12:
+                    owner, fn = runner_target
+                    ident = owner.path, fn.lineno
+                    if ident not in active:
+                        self._visited_functions.add(ident)
+                        params = [*fn.args.posonlyargs, *fn.args.args]
+                        is_self_method = (
+                            owner_class is not None
+                            and isinstance(call.args[0], ast.Attribute)
+                            and isinstance(call.args[0].value, ast.Name)
+                            and call.args[0].value.id == "self"
+                        )
+                        args: dict[str, str] = {}
+                        if is_self_method:
+                            args.update({k: v for k, v in env.items() if k.startswith("self.")})
+                            if params and params[0].arg == "self":
+                                params = params[1:]
+                        args.update({p.arg: symbol(a) for p, a in zip(params, call.args[1:])})
+                        site = (mod.path, call.lineno, call.col_offset + 1)
+                        return self._scope(
+                            owner, fn.body, args, (*calls, site), (*active, ident),
+                            owner_class=owner_class if is_self_method else None,
+                            enclosing_aliases=scope_aliases if owner is mod else None,
+                        )
+                return None
             if binding:
                 if owner_class and binding.startswith("self."):
                     instance = f"{owner_class}.{binding}"
                 else:
                     instance = f"{mod.name}.{calls!r}.{binding}" if calls else f"{mod.name}.{binding}"
-                if instance := self._register_instance(
-                    mod, call, instance, binding,
-                    bindings=env, local_functions=functions, scope_calls=calls, owner_class=owner_class,
-                ):
+                if instance := self._register_instance(mod, call, instance, binding):
                     return instance
             target = self.functions.get(symbol(call.func))
             if target and len(calls) < 12:
@@ -401,12 +649,17 @@ class Index:
                     args = {p.arg: symbol(a) for p, a in zip(params, call.args)}
                     args.update({kw.arg: symbol(kw.value) for kw in call.keywords if kw.arg})
                     site = (mod.path, call.lineno, call.col_offset + 1)
-                    return self._scope(owner, fn.body, args, (*calls, site), (*active, ident))
+                    return self._scope(
+                        owner, fn.body, args, (*calls, site), (*active, ident),
+                        enclosing_aliases=scope_aliases if owner is mod else None,
+                    )
             return None
 
         for stmt in statements:
             self.tick()
-            if isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)) and calls:
+                mod.add_import(stmt, scope_aliases)
+            elif isinstance(stmt, (ast.Assign, ast.AnnAssign)) and stmt.value is not None:
                 targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
                 for t in targets:
                     if isinstance(t, ast.Name):
@@ -431,10 +684,9 @@ class Index:
                         instance = env.get(owner, self.resolve(mod, owner))
                         instance = self.instance_aliases.get(instance, instance)
                         if instance in self.instances:
-                            list_kind = LIST_DECORATOR_KINDS[dec_fn.attr]
-                            names = self._extract_declared_names(mod, stmt, list_kind, local_assigns)
-                            if names:
-                                self.declared_capabilities.setdefault(instance, {}).setdefault(list_kind, set()).update(names)
+                            self._record_list_handler(
+                                mod, dec, (mod, stmt), instance, dec_fn.attr, local_assigns, scope_aliases
+                            )
                     else:
                         attr = dec_fn.attr if isinstance(dec_fn, ast.Attribute) else None
                         self.register(
@@ -463,12 +715,9 @@ class Index:
                                 mod, call.args[0], bindings=env, local_functions=functions, owner_class=owner_class
                             )
                             if handler:
-                                list_kind = LIST_DECORATOR_KINDS[attr]
-                                h_mod, h_fn = handler
-                                extra_assigns = local_assigns if h_mod is mod else {}
-                                names = self._extract_declared_names(h_mod, h_fn, list_kind, extra_assigns)
-                                if names:
-                                    self.declared_capabilities.setdefault(instance, {}).setdefault(list_kind, set()).update(names)
+                                self._record_list_handler(
+                                    mod, inner_call, handler, instance, attr, local_assigns, scope_aliases
+                                )
                             elif (mod.path, call.lineno) not in self.unresolved:
                                 self.unresolved.append((mod.path, call.lineno))
                     elif attr in REGISTRATIONS:
@@ -488,7 +737,10 @@ class Index:
                 known = literal(stmt.test)
                 paths = (stmt.body if known else stmt.orelse,) if isinstance(known, bool) else (stmt.body, stmt.orelse)
                 for body in paths:
-                    self._scope(mod, body, env, calls, active, owner_class=owner_class)
+                    self._scope(
+                        mod, body, env, calls, active,
+                        owner_class=owner_class, enclosing_aliases=scope_aliases,
+                    )
             elif isinstance(stmt, ast.Return):
                 return resolve_call(stmt.value, None) if isinstance(stmt.value, ast.Call) else symbol(stmt.value)
         return None

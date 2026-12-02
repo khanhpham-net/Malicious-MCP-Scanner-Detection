@@ -343,6 +343,7 @@ class PackageJsonAnalysisResult:
     analysis_boundaries: list[AnalysisBoundary] = field(default_factory=list)
     diagnostics: list[dict[str, Any]] = field(default_factory=list)
     install_script_provenance: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    entrypoint_paths: set[str] = field(default_factory=set)
     status: str = "complete"
 
 
@@ -376,6 +377,33 @@ def _extract_remote_spec_scheme(spec: str) -> str | None:
     return None
 
 
+def _resolve_snapshot_entrypoint(
+    manifest_rel_path: str,
+    raw_target: str,
+    files_by_rel: dict[str, SourceFileRecord],
+) -> str | None:
+    resolved_rel, path_err = _resolve_script_rel_path(manifest_rel_path, raw_target)
+    if path_err is not None or resolved_rel is None:
+        return None
+    candidates = [resolved_rel]
+    base = posixpath.basename(resolved_rel)
+    if "." not in base:
+        candidates.extend(
+            [f"{resolved_rel}{ext}" for ext in (".js", ".cjs", ".mjs", ".ts", ".mts", ".cts", ".jsx", ".tsx")]
+        )
+        candidates.extend(
+            [f"{resolved_rel}/index{ext}" for ext in (".js", ".cjs", ".mjs", ".ts", ".mts", ".cts")]
+        )
+    elif resolved_rel.endswith((".js", ".mjs", ".cjs")):
+        stem = resolved_rel.rsplit(".", 1)[0]
+        candidates.extend([f"{stem}.ts", f"{stem}.mts", f"{stem}.cts", f"{stem}.tsx"])
+    for cand in candidates:
+        rec = files_by_rel.get(cand)
+        if rec is not None and rec.text is not None:
+            return cand
+    return None
+
+
 def _analyze_single_package_json(
     record: SourceFileRecord,
     *,
@@ -383,15 +411,16 @@ def _analyze_single_package_json(
     files_by_rel: dict[str, SourceFileRecord],
     skipped_by_rel: dict[str, str],
     errors_by_rel: dict[str, str],
-) -> tuple[list[Finding], set[str], list[dict[str, Any]], list[AnalysisBoundary], dict[str, list[dict[str, Any]]]]:
+) -> tuple[list[Finding], set[str], list[dict[str, Any]], list[AnalysisBoundary], dict[str, list[dict[str, Any]]], set[str]]:
     findings: list[Finding] = []
     frameworks: set[str] = set()
     diagnostics: list[dict[str, Any]] = []
     boundaries: list[AnalysisBoundary] = []
     provenance: dict[str, list[dict[str, Any]]] = {}
+    entrypoint_paths: set[str] = set()
 
     if record.text is None:
-        return findings, frameworks, diagnostics, boundaries, provenance
+        return findings, frameworks, diagnostics, boundaries, provenance, entrypoint_paths
 
     try:
         payload = json.loads(record.text)
@@ -404,7 +433,7 @@ def _analyze_single_package_json(
                 "message": f"Malformed or unsupported JSON in {record.rel_path} ({type(error).__name__}).",
             }
         )
-        return findings, frameworks, diagnostics, boundaries, provenance
+        return findings, frameworks, diagnostics, boundaries, provenance, entrypoint_paths
 
     if not isinstance(payload, dict):
         diagnostics.append(
@@ -414,7 +443,29 @@ def _analyze_single_package_json(
                 "message": f"Top-level JSON in {record.rel_path} is not an object.",
             }
         )
-        return findings, frameworks, diagnostics, boundaries, provenance
+        return findings, frameworks, diagnostics, boundaries, provenance, entrypoint_paths
+
+    raw_entrypoints: list[str] = []
+    for key in ("main", "module"):
+        val = payload.get(key)
+        if isinstance(val, str) and val.strip():
+            raw_entrypoints.append(val)
+    bin_field = payload.get("bin")
+    if isinstance(bin_field, str) and bin_field.strip():
+        raw_entrypoints.append(bin_field)
+    elif isinstance(bin_field, dict):
+        for val in bin_field.values():
+            if isinstance(val, str) and val.strip():
+                raw_entrypoints.append(val)
+    scripts_obj = payload.get("scripts")
+    if isinstance(scripts_obj, dict) and isinstance(scripts_obj.get("start"), str):
+        raw_entrypoints.extend(
+            _extract_local_script_targets(scripts_obj["start"], defined_scripts=scripts_obj)
+        )
+    for raw_ep in raw_entrypoints:
+        matched_ep = _resolve_snapshot_entrypoint(record.rel_path, raw_ep, files_by_rel)
+        if matched_ep is not None:
+            entrypoint_paths.add(matched_ep)
 
     # Detect JS/TS MCP frameworks from declared dependencies
     for dep_section in ("dependencies", "devDependencies", "peerDependencies", "optionalDependencies"):
@@ -513,7 +564,7 @@ def _analyze_single_package_json(
 
     scripts = payload.get("scripts")
     if not isinstance(scripts, dict):
-        return findings, frameworks, diagnostics, boundaries, provenance
+        return findings, frameworks, diagnostics, boundaries, provenance, entrypoint_paths
 
     for hook_name in sorted(scripts.keys()):
         if hook_name not in LIFECYCLE_HOOKS:
@@ -783,7 +834,7 @@ def _analyze_single_package_json(
                     )
                 )
 
-    return findings, frameworks, diagnostics, boundaries, provenance
+    return findings, frameworks, diagnostics, boundaries, provenance, entrypoint_paths
 
 
 def _extract_gyp_command_expansions(raw_text: str) -> list[tuple[int, str]]:
@@ -1022,6 +1073,7 @@ def analyze_package_json_files(
     all_diagnostics: list[dict[str, Any]] = []
     all_boundaries: list[AnalysisBoundary] = []
     all_provenance: dict[str, list[dict[str, Any]]] = {}
+    all_entrypoints: set[str] = set()
     timed_out = False
 
     for record in pkg_files:
@@ -1035,7 +1087,7 @@ def analyze_package_json_files(
                 )
             )
             break
-        f_list, fws, diags, bounds, prov = _analyze_single_package_json(
+        f_list, fws, diags, bounds, prov, entrypoints = _analyze_single_package_json(
             record,
             server_id=server_id,
             files_by_rel=files_by_rel,
@@ -1046,6 +1098,7 @@ def analyze_package_json_files(
         all_frameworks.update(fws)
         all_diagnostics.extend(diags)
         all_boundaries.extend(bounds)
+        all_entrypoints.update(entrypoints)
         for target_rel, entries in prov.items():
             all_provenance.setdefault(target_rel, []).extend(entries)
 
@@ -1081,5 +1134,6 @@ def analyze_package_json_files(
         analysis_boundaries=all_boundaries,
         diagnostics=all_diagnostics,
         install_script_provenance=all_provenance,
+        entrypoint_paths=all_entrypoints,
         status=status,
     )

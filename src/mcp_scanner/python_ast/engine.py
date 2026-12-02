@@ -97,6 +97,7 @@ class Engine:
         self.tick = tick
         self.globals: dict[str, dict[str, Value]] = {}
         self.closures = {}
+        self.class_instances: dict[str, list[Value]] = {}
         self.handler_globals = None
         self.copy_memo = {}
         self.findings = {}
@@ -135,15 +136,59 @@ class Engine:
             self.handler_globals = {}
             self.copy_memo = {}
             env = self.module_env(module.name).copy()
-            captured = self.closures.get((module.name, fn.lineno, reg.scope_calls), {})
-            env.update(deepcopy(captured, self.copy_memo))
+            captured = self.closures.get((module.name, fn.lineno, reg.scope_calls))
+            if captured is None:
+                matching = [
+                    c_env
+                    for (c_mod, c_line, _), c_env in self.closures.items()
+                    if c_mod == module.name and c_line == fn.lineno
+                ]
+                if reg.owner_class and matching:
+                    owner_matches = [
+                        c_env for c_env in matching
+                        if isinstance(c_env.get("self"), Value) and c_env["self"].ref == reg.owner_class
+                    ]
+                    if owner_matches:
+                        matching = owner_matches
+                if len(matching) == 1:
+                    captured = matching[0]
+                elif matching:
+                    captured = {}
+                    all_keys = {k for m_env in matching for k in m_env}
+                    for k in all_keys:
+                        vals = [m_env[k] for m_env in matching if k in m_env]
+                        merged = vals[0]
+                        for v in vals[1:]:
+                            merged = joined(merged, v)
+                        captured[k] = merged
+            env.update(deepcopy(captured or {}, self.copy_memo))
             self_val = None
             if reg.owner_class:
-                self_val = Value(ref=reg.owner_class)
-                if not (isinstance(env.get("self"), Value) and env["self"].ref == reg.owner_class):
+                if isinstance(env.get("self"), Value) and env["self"].ref == reg.owner_class:
+                    self_val = env["self"]
+                elif self.class_instances.get(reg.owner_class):
+                    recorded = [deepcopy(inst, self.copy_memo) for inst in self.class_instances[reg.owner_class]]
+                    if len(recorded) == 1:
+                        self_val = recorded[0]
+                    else:
+                        merged_fields: dict[str, Value] = {}
+                        for inst in recorded:
+                            for fk, fv in inst.fields.items():
+                                merged_fields[fk] = joined(merged_fields[fk], fv) if fk in merged_fields else fv
+                        self_val = Value(ref=reg.owner_class, fields=merged_fields)
                     env["self"] = self_val
                 else:
-                    self_val = env["self"]
+                    self_val = Value(ref=reg.owner_class)
+                    initializer = self.index.method(reg.owner_class, "__init__")
+                    if initializer:
+                        init_mod, _ = initializer
+                        init_env = self.module_env(init_mod.name).copy()
+                        init_frame = Frame(self, init_mod, init_env, worker_effects=[])
+                        try:
+                            init_frame.invoke(fn, *initializer, [self_val], {})
+                        except DeferredCall:
+                            pass
+                    env["self"] = self_val
             frame = Frame(self, module, env, reg=reg, stack=((module.name, fn.lineno),))
             if self_val is not None:
                 frame.method_self = self_val
@@ -694,6 +739,10 @@ class Frame:
                 instance.fields.update(zip(annotations, args))
                 instance.fields.update(kw)
             instance.marks = combine(*instance.fields.values()).marks
+            if self.reg is None and self.worker_effects is None:
+                bucket = self.engine.class_instances.setdefault(name, [])
+                if len(bucket) < 8:
+                    bucket.append(deepcopy(instance))
             return instance
         if name in index.functions:
             return self.invoke(node, *index.functions[name], args, kw, possible=possible)
@@ -792,6 +841,10 @@ class Frame:
             if (not callee.unresolved_callable and not name and isinstance(node.func, ast.Name)
                     and node.func.id in self.env and self.reg):
                 self.incomplete("dynamic_dispatch", "Indirect callable could not be resolved.")
+            if name in {"anyio.run", "trio.run"} and args:
+                runner_res = self.first_party_call(node, args[0], args[1:], {})
+                if runner_res is not None:
+                    return runner_res
             resolved = self.first_party_call(node, callee, args, kw)
             if resolved is not None:
                 return resolved

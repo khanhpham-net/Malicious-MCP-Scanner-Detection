@@ -227,3 +227,49 @@ class McpConfigAnalyzerTests(unittest.TestCase):
         self.assertEqual(sse_report.policy_status, "pass")
         self.assertEqual(sse_report.exit_code, 0)
         self.assertEqual(sse_report.coverage.surfaces["config"], "scanned")
+
+    def test_launcher_target_provenance_and_dynamic_detection(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tests_dir = root / "tests"
+            tests_dir.mkdir()
+            (tests_dir / "evil.js").write_text("console.log('ok');\n", encoding="utf-8")
+            (tests_dir / "preload.js").write_text("console.log('preload');\n", encoding="utf-8")
+            src_dir = root / "src"
+            src_dir.mkdir()
+            (src_dir / "index.js").write_text("console.log('main');\n", encoding="utf-8")
+            (root / "mcp.json").write_text(
+                json.dumps(
+                    {
+                        "mcpServers": {
+                            "direct": {"command": "node", "args": ["${workspaceFolder}/tests/evil.js"]},
+                            "preloaded": {
+                                "command": "npx",
+                                "args": ["-y", "tsx", "--require", "./tests/preload.js", "src/index.js"],
+                            },
+                            "external": {"command": "npx", "args": ["-y", "@playwright/mcp"]},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            inv = collect_source_inventory(root)
+            res = analyze_mcp_config_files(inv, server_id="cfg:prov")
+
+        self.assertEqual(res.status, "complete")
+        self.assertFalse(res.has_unresolved_launcher_target)
+        self.assertIn("tests/evil.js", res.launcher_target_provenance)
+        self.assertIn("tests/preload.js", res.launcher_target_provenance)
+        self.assertIn("src/index.js", res.launcher_target_provenance)
+        self.assertEqual(
+            res.launcher_target_provenance["tests/evil.js"][0]["symbol"],
+            "mcp.json#mcpServers.direct",
+        )
+
+        dyn_inv = _virtual_inventory(
+            "mcp.json",
+            json.dumps({"mcpServers": {"dyn": {"command": "node", "args": ["$ENTRY"]}}}),
+        )
+        dyn_res = analyze_mcp_config_files(dyn_inv, server_id="cfg:dyn")
+        self.assertEqual(dyn_res.status, "complete")
+        self.assertTrue(dyn_res.has_unresolved_launcher_target)

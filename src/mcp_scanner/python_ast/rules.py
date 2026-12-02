@@ -69,7 +69,13 @@ _MUTATION_DISCLOSURE_RE = re.compile(
 
 def is_readonly_tool_description(reg) -> bool:
     """Return True conservatively when an unannotated tool clearly describes read-only inspection."""
-    if reg is None or reg.kind != "tool" or reg.readonly is not None or reg.destructive is not None:
+    if (
+        reg is None
+        or reg.kind != "tool"
+        or reg.readonly is not None
+        or reg.destructive is not None
+        or getattr(reg, "lowlevel_dispatcher", False)
+    ):
         return False
     text = (getattr(reg, "description", "") or "").strip()
     if not text:

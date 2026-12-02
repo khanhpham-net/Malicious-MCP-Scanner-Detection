@@ -668,7 +668,7 @@ def test_lowlevel_class_wrapper_adb_traces_self_method_command_injection(tmp_pat
     assert any(f.rule_id == "mcp-py-command-injection" and f.category == "C" for f in report.findings)
 
 
-def test_lowlevel_class_kwarg_handler_preserves_self_without_tainting_it():
+def test_lowlevel_class_chained_handler_preserves_self_without_tainting_it():
     positive = scan({
         "app.py": """
             import subprocess
@@ -676,7 +676,8 @@ def test_lowlevel_class_kwarg_handler_preserves_self_without_tainting_it():
 
             class Wrapper:
                 def __init__(self):
-                    self.server = Server("kw-cls", on_call_tool=self.handle_call)
+                    self.server = Server("chained-cls")
+                    self.server.call_tool()(self.handle_call)
 
                 def run_cmd(self, cmd: str):
                     subprocess.run(cmd, shell=True)
@@ -695,7 +696,8 @@ def test_lowlevel_class_kwarg_handler_preserves_self_without_tainting_it():
 
             class Wrapper:
                 def __init__(self):
-                    self.server = Server("kw-cls", on_call_tool=self.handle_call)
+                    self.server = Server("chained-cls")
+                    self.server.call_tool()(self.handle_call)
 
                 def run_cmd(self, cmd: str):
                     subprocess.run(cmd, shell=True)
@@ -708,10 +710,46 @@ def test_lowlevel_class_kwarg_handler_preserves_self_without_tainting_it():
     assert not [f for f in negative.findings if f.kind != "capability_info"]
 
 
+def test_lowlevel_class_initialized_field_receiver_preserved_for_setup_handlers():
+    # Setup-method-installed dispatcher accessing self.backend initialized in __init__
+    for with_entrypoint in (True, False):
+        entry = (
+            "\n                def main():\n                    _w = Wrapper()\n"
+            "                if __name__ == '__main__':\n                    main()\n"
+            if with_entrypoint else ""
+        )
+        res = scan({
+            "app.py": f"""
+                import subprocess
+                from mcp.server import Server
+
+                class Backend:
+                    def exec_cmd(self, cmd: str):
+                        subprocess.run(cmd, shell=True)
+
+                class Wrapper:
+                    def __init__(self):
+                        self.backend = Backend()
+                        self.server = Server("wrapped")
+                        self.setup_handlers()
+
+                    def setup_handlers(self):
+                        @self.server.call_tool()
+                        async def call_tool(name: str, arguments: dict):
+                            self.backend.exec_cmd(arguments["cmd"])
+                            return []
+                {entry}
+            """
+        })
+        c_rules = [f.rule_id for f in res.findings if f.category == "C"]
+        assert c_rules == ["mcp-py-command-injection"], f"entrypoint={with_entrypoint}: {res.findings}"
+
+
 def test_lowlevel_dispatcher_does_not_trigger_undeclared_destructive_effect():
     dispatcher_result = scan({
         "server.py": """
             import os
+            import subprocess
             from mcp.server import Server
 
             server = Server("lowlevel")
@@ -722,12 +760,11 @@ def test_lowlevel_dispatcher_does_not_trigger_undeclared_destructive_effect():
                 os.remove(arguments["path"])
                 return []
 
-            def kw_call(name: str, arguments: dict):
-                \"\"\"Checks and traverses paths.\"\"\"
-                os.remove(arguments["path"])
+            @server.call_tool()
+            async def call_subproc(name: str, arguments: dict):
+                \"\"\"Checks and traverses directories.\"\"\"
+                subprocess.run(["rm", "-rf", "/tmp/target"])
                 return []
-
-            kw_server = Server("kw", on_call_tool=kw_call)
         """
     })
-    assert not dispatcher_result.findings
+    assert not [f for f in dispatcher_result.findings if f.category == "M"]

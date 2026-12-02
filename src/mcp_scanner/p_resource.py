@@ -81,11 +81,14 @@ def _extract_resources(inventory, servers, *, metadata, deadline):
         problem("P_RESOURCE_NO_STATIC_RETURN", location(path, handler))
         return None
 
+    from .p_lowlevel import extract_lowlevel_resource_metadata
     try:
         for server in servers:
             for registration in server.get("registrations", []):
                 tick()
                 if registration["kind"] != "resource":
+                    continue
+                if metadata and registration.get("lowlevel_dispatcher"):
                     continue
                 declaration = SourceSpan.from_dict(registration["declaration_span"])
                 handler_span = SourceSpan.from_dict(registration["handler_span"])
@@ -140,6 +143,8 @@ def _extract_resources(inventory, servers, *, metadata, deadline):
                         text=text, content_span=span, declaration_span=declaration,
                         trace=trace, field_path=field_path,
                     ))
+            if metadata:
+                extract_lowlevel_resource_metadata(inventory, server, result, deadline=deadline)
     except (TimeoutError, RecursionError):
         result.status = "partial"
         result.diagnostics.append({
