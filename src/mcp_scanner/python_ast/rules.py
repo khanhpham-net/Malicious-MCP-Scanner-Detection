@@ -233,9 +233,17 @@ def process(frame, node, name, args, kw, *, uncertain_args: bool = False):
         behavior = "shell_sensitive_transfer" if effect == SENSITIVE_TRANSFER else "risky_fixed_execution"
         frame.emit(node, behavior, branch_step, symbol=name, detail=effect)
     elif frame.reg:
-        has_omitted_args = uncertain_args if name.endswith("subprocess_exec") else (not shell and command.unknown_length)
+        has_omitted_args = uncertain_args if name.endswith("subprocess_exec") else (
+            not shell and command.unknown_length and not command.possible_lengths
+        )
         if not has_omitted_args:
-            partial_argv = [item.constant if isinstance(item.constant, str) else None for item in effective_worker_args]
+            extra_literals = [
+                c for item in effective_worker_args for c in item.tail_constants
+            ] + (list(command.tail_constants) if (not shell and not name.endswith("subprocess_exec")) else [])
+            partial_argv = [
+                *[item.constant if isinstance(item.constant, str) else None for item in effective_worker_args],
+                *extra_literals,
+            ]
             mut_effect = destructive_or_mutating_process_effect(partial_argv)
             if mut_effect:
                 if frame.reg.kind == "resource":

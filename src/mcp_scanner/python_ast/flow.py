@@ -35,6 +35,8 @@ class Value:
     unknown_length: bool = False
     min_length: int = 0
     max_length: int | None = None
+    possible_lengths: tuple[int, ...] = ()
+    tail_constants: tuple[str, ...] = ()
     fields: dict[str, Value] = field(default_factory=dict)
 
     def mark(self, name: str, step: TraceStep) -> Value:
@@ -133,6 +135,26 @@ def length_bounds(value: Value) -> tuple[int, int | None]:
     return max(value.min_length, len(value.prefix_items)), value.max_length
 
 
+def sequence_lengths(value: Value) -> tuple[int, ...]:
+    if not value.unknown_length:
+        if value.ref in ORDERED_SEQUENCE_REFS:
+            return (len(value.items),)
+        if value.ref == "set":
+            lmin, lmax = length_bounds(value)
+            if lmax is not None and lmax - lmin <= 3:
+                return tuple(range(lmin, lmax + 1))
+        return ()
+    return value.possible_lengths
+
+
+def _tail_literals(value: Value, common: int) -> tuple[str, ...]:
+    if not value.unknown_length:
+        return tuple(item.constant for item in value.items[common:] if isinstance(item.constant, str))[:16]
+    vals = [item.constant for item in value.prefix_items[common:] if isinstance(item.constant, str)]
+    vals.extend(value.tail_constants)
+    return tuple(dict.fromkeys(vals))[:16]
+
+
 def joined(
     left: Value,
     right: Value,
@@ -211,6 +233,8 @@ def joined(
     unknown_length = False
     min_length = 0
     max_length: int | None = None
+    possible_lengths: tuple[int, ...] = ()
+    tail_constants: tuple[str, ...] = ()
     if left.ref in _ITERABLE_REFS and right.ref in _ITERABLE_REFS:
         same_exact = not left.unknown_length and not right.unknown_length and len(left.items) == len(right.items)
         compatible_exact = (
@@ -228,6 +252,12 @@ def joined(
             rmin, rmax = length_bounds(right)
             min_length = min(lmin, rmin)
             max_length = max(lmax, rmax) if (lmax is not None and rmax is not None) else None
+            llen = sequence_lengths(left)
+            rlen = sequence_lengths(right)
+            if llen and rlen:
+                merged_lens = tuple(sorted(set(llen) | set(rlen)))
+                if len(merged_lens) <= 4:
+                    possible_lengths = merged_lens
             common = 0
             if ref in ORDERED_SEQUENCE_REFS:
                 left_p = left.prefix_items if left.unknown_length else left.items
@@ -242,6 +272,9 @@ def joined(
                 Value(marks=_tail_marks(left, common)),
                 Value(marks=_tail_marks(right, common)),
             ).marks
+            left_lits = _tail_literals(left, common)
+            right_lits = set(_tail_literals(right, common))
+            tail_constants = tuple(lit for lit in left_lits if lit in right_lits)[:16]
             min_length = max(min_length, len(prefix_items))
 
     if left.fields or right.fields:
@@ -291,5 +324,7 @@ def joined(
     result.unknown_length = unknown_length
     result.min_length = min_length
     result.max_length = max_length
+    result.possible_lengths = possible_lengths
+    result.tail_constants = tail_constants
     result.fields = fields
     return result

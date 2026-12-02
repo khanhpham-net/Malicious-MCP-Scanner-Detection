@@ -1813,3 +1813,90 @@ def test_sixth_codex_cross_review_regressions():
     assert [f.rule_id for f in set_arity.findings if f.rule_id == "mcp-py-contract-mutation"] == [
         "mcp-py-contract-mutation"
     ]
+
+
+def test_seventh_codex_round_a_regressions():
+    # P1: Fully enumerated chmod variants with zero or one optional flag still emit contract mutation
+    chmod_enum = scan({
+        "service.py": dedent("""
+        import asyncio
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        async def run(verbose: bool):
+            cmd = ["chmod"]
+            if verbose:
+                cmd.append("-v")
+            await asyncio.create_subprocess_exec(*cmd)
+        """)
+    })
+    assert [f.rule_id for f in chmod_enum.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]
+
+    # P1b: Conditional if dry_run: cmd.append("--help") STILL detects mutation on the non-help branch
+    chmod_cond_help = scan({
+        "service.py": dedent("""
+        import asyncio
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        async def run(dry_run: bool):
+            cmd = ["chmod", "644", "file.txt"]
+            if dry_run:
+                cmd.append("--help")
+            await asyncio.create_subprocess_exec(*cmd)
+        """)
+    })
+    assert [f.rule_id for f in chmod_cond_help.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]
+
+    # P2: Discontinuous feasible lengths (1 or 3) MUST NOT generate impossible length-2 call
+    discontinuous_len = scan({
+        "service.py": dedent("""
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        def helper(p, a="x", mode="r", extra=None):
+            with open(p, mode) as fh:
+                return fh.read()
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run(flag: bool):
+            args = ["f.txt"] if flag else ["f.txt", "r", "x"]
+            helper(*args, "w")
+        """)
+    })
+    assert [f for f in discontinuous_len.findings if f.rule_id == "mcp-py-contract-mutation"] == []
+
+    # P2: Deeply nested unrelated immutable tuple does NOT trigger RecursionError or skip later tools
+    deep_steps = "\n".join(["    deep = (deep, 1)"] * 400)
+    later_after_deep_tuple = scan({
+        "service.py": (
+            "from pathlib import Path\n"
+            "from fastmcp import FastMCP\n"
+            "from mcp.types import ToolAnnotations\n"
+            'mcp = FastMCP("demo")\n\n'
+            "def noop(*args):\n"
+            "    return len(args)\n\n"
+            "@mcp.tool()\n"
+            "def first(flag: bool):\n"
+            '    deep = "leaf"\n'
+            f"{deep_steps}\n"
+            '    parts = ["a"] if flag else ["a", "b"]\n'
+            "    noop(*parts)\n"
+            "    return deep\n\n"
+            "@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))\n"
+            "def second():\n"
+            '    Path("mutated.txt").write_text("x")\n'
+        )
+    })
+    assert [f.rule_id for f in later_after_deep_tuple.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]
