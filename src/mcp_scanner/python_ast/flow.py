@@ -242,18 +242,37 @@ def joined(
             or (left.ref in ORDERED_SEQUENCE_REFS and right.ref in ORDERED_SEQUENCE_REFS)
             or len(left.items) <= 1
         )
+        lmin, lmax = length_bounds(left)
+        rmin, rmax = length_bounds(right)
+        llen = sequence_lengths(left)
+        rlen = sequence_lengths(right)
         if same_exact and compatible_exact:
-            if not ref:
-                ref = "sequence"
-            items = tuple(joined(a, b, _seen, _reuse, _seen_fields, _reuse_fields) for a, b in zip(left.items, right.items))
+            merged_items = tuple(
+                joined(a, b, _seen, _reuse, _seen_fields, _reuse_fields) for a, b in zip(left.items, right.items)
+            )
+            if ref == "set" and len(merged_items) > 1 and _constant_set_cardinality(merged_items) is None:
+                unknown_length = True
+                min_length = min(lmin, rmin)
+                max_length = max(lmax, rmax) if (lmax is not None and rmax is not None) else None
+                if llen and rlen:
+                    merged_lens = tuple(sorted(set(llen) | set(rlen)))
+                    if len(merged_lens) <= 4:
+                        possible_lengths = merged_lens
+                suffix_marks = combine(
+                    Value(marks=_tail_marks(left, 0)),
+                    Value(marks=_tail_marks(right, 0)),
+                ).marks
+                left_lits = _tail_literals(left, 0)
+                right_lits = set(_tail_literals(right, 0))
+                tail_constants = tuple(lit for lit in left_lits if lit in right_lits)[:16]
+            else:
+                if not ref:
+                    ref = "sequence"
+                items = merged_items
         else:
             unknown_length = True
-            lmin, lmax = length_bounds(left)
-            rmin, rmax = length_bounds(right)
             min_length = min(lmin, rmin)
             max_length = max(lmax, rmax) if (lmax is not None and rmax is not None) else None
-            llen = sequence_lengths(left)
-            rlen = sequence_lengths(right)
             if llen and rlen:
                 merged_lens = tuple(sorted(set(llen) | set(rlen)))
                 if len(merged_lens) <= 4:
@@ -277,30 +296,29 @@ def joined(
             tail_constants = tuple(lit for lit in left_lits if lit in right_lits)[:16]
             min_length = max(min_length, len(prefix_items))
 
-    if left.fields or right.fields:
-        fpair = (id(left.fields), id(right.fields))
-        if fpair in _seen_fields:
-            fields = _seen_fields[fpair]
+    fpair = (id(left.fields), id(right.fields))
+    if fpair in _seen_fields:
+        fields = _seen_fields[fpair]
+    elif left.fields or right.fields or (_reuse_fields and fpair in _reuse_fields):
+        target_fields = _reuse_fields.get(fpair) if _reuse_fields else None
+        fields = target_fields if target_fields is not None else {}
+        _seen_fields[fpair] = fields
+        merged_entries = {
+            k: joined(
+                left.fields.get(k, ABSENT_VALUE),
+                right.fields.get(k, ABSENT_VALUE),
+                _seen,
+                _reuse,
+                _seen_fields,
+                _reuse_fields,
+            )
+            for k in left.fields.keys() | right.fields.keys()
+        }
+        if target_fields is not None:
+            target_fields.clear()
+            target_fields.update(merged_entries)
         else:
-            target_fields = _reuse_fields.get(fpair) if _reuse_fields else None
-            fields = target_fields if target_fields is not None else {}
-            _seen_fields[fpair] = fields
-            merged_entries = {
-                k: joined(
-                    left.fields.get(k, ABSENT_VALUE),
-                    right.fields.get(k, ABSENT_VALUE),
-                    _seen,
-                    _reuse,
-                    _seen_fields,
-                    _reuse_fields,
-                )
-                for k in left.fields.keys() | right.fields.keys()
-            }
-            if target_fields is not None:
-                target_fields.clear()
-                target_fields.update(merged_entries)
-            else:
-                fields.update(merged_entries)
+            fields.update(merged_entries)
     else:
         fields = {}
 

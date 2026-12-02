@@ -1182,6 +1182,8 @@ class Frame:
                 )
             initial = self.env
             orig_self = self.method_self
+            using_handler_globals = self.engine.handler_globals is not None
+            orig_globals = self.engine.handler_globals if using_handler_globals else self.engine.globals
             tracked, tracked_fields, immutable_memo = self._collect_mutable_values([
                 *initial.values(),
                 recv,
@@ -1189,9 +1191,11 @@ class Frame:
                 *kw.values(),
                 *(val for args_list in arg_variants for val in args_list),
                 *([orig_self] if orig_self is not None else []),
+                *(v for env_map in orig_globals.values() for v in env_map.values()),
             ])
             returns: list[Value] = []
             paths: list[dict[str, Value]] = []
+            global_variants: list[dict[str, dict[str, Value]]] = []
             memos: list[dict[int, object]] = []
             for call_args in arg_variants:
                 memo: dict[int, object] = dict(immutable_memo)
@@ -1203,9 +1207,18 @@ class Frame:
                     variant_kw = deepcopy(kw, memo)
                     if orig_self is not None:
                         self.method_self = deepcopy(orig_self, memo)
+                    variant_globals = deepcopy(orig_globals, memo)
+                    if using_handler_globals:
+                        self.engine.handler_globals = variant_globals
+                    else:
+                        self.engine.globals = variant_globals
                 except RecursionError:
                     self.env = initial
                     self.method_self = orig_self
+                    if using_handler_globals:
+                        self.engine.handler_globals = orig_globals
+                    else:
+                        self.engine.globals = orig_globals
                     self.incomplete("budget_exceeded", "Starred call state exceeded recursion copy budget.")
                     return self._invoke_call(
                         node, name, recv, callee, arg_variants[0], kw, possible=True, uncertain_args=True
@@ -1220,13 +1233,20 @@ class Frame:
                 except DeferredCall:
                     self.deferred = True
                     continue
+                finally:
+                    if using_handler_globals:
+                        self.engine.handler_globals = orig_globals
+                    else:
+                        self.engine.globals = orig_globals
                 paths.append(self.env)
+                global_variants.append(variant_globals)
                 memos.append(memo)
             self.method_self = orig_self
             if not paths:
                 self.env = initial
                 raise DeferredCall
             merged_env = dict(paths[0])
+            merged_globals = {mod: dict(env_map) for mod, env_map in global_variants[0].items()}
             merged_ret = returns[0]
             cur_map = {oid: memos[0][oid] for oid in tracked if oid in memos[0]}
             cur_fields = {fid: memos[0][fid] for fid in tracked_fields if fid in memos[0]}
@@ -1240,6 +1260,10 @@ class Frame:
                     if fid in cur_fields
                 }
                 next_env = {k: joined(val, val, seen, reuse, seen_fields, reuse_fields) for k, val in merged_env.items()}
+                next_globals = {
+                    mod: {k: joined(val, val, seen, reuse, seen_fields, reuse_fields) for k, val in env_map.items()}
+                    for mod, env_map in merged_globals.items()
+                }
                 merged_ret = joined(merged_ret, merged_ret, seen, reuse, seen_fields, reuse_fields)
                 for val in cur_map.values():
                     joined(val, val, seen, reuse, seen_fields, reuse_fields)
@@ -1256,6 +1280,8 @@ class Frame:
                         seen_fields[fpair] = orig_f
                 initial.clear()
                 initial.update(next_env)
+                orig_globals.clear()
+                orig_globals.update(next_globals)
                 self.env = initial
                 return merged_ret
             for idx in range(1, len(paths)):
@@ -1284,6 +1310,14 @@ class Frame:
                     k: joined(merged_env.get(k, ABSENT_VALUE), paths[idx].get(k, ABSENT_VALUE), seen, reuse, seen_fields, reuse_fields)
                     for k in merged_env.keys() | paths[idx].keys()
                 }
+                next_globals = {}
+                for mod in merged_globals.keys() | global_variants[idx].keys():
+                    lg = merged_globals.get(mod, {})
+                    rg = global_variants[idx].get(mod, {})
+                    next_globals[mod] = {
+                        k: joined(lg.get(k, ABSENT_VALUE), rg.get(k, ABSENT_VALUE), seen, reuse, seen_fields, reuse_fields)
+                        for k in lg.keys() | rg.keys()
+                    }
                 merged_ret = joined(merged_ret, returns[idx], seen, reuse, seen_fields, reuse_fields)
                 cur_map = {
                     oid: joined(cur_map[oid], memos[idx][oid], seen, reuse, seen_fields, reuse_fields)
@@ -1312,8 +1346,11 @@ class Frame:
                         next_fields[fid] = target_f
                 cur_fields = next_fields
                 merged_env = next_env
+                merged_globals = next_globals
             initial.clear()
             initial.update(merged_env)
+            orig_globals.clear()
+            orig_globals.update(merged_globals)
             self.env = initial
             return merged_ret
         if isinstance(node, (ast.List, ast.Set, ast.Tuple)):
@@ -1401,7 +1438,10 @@ class Frame:
                                 prefix.extend(elt_prefix[:avail])
                                 tail_sources.extend(elt_prefix[avail:])
                                 tail_sources.append(
-                                    Value(marks=elt.suffix_marks or (elt.marks if not elt_prefix else {}))
+                                    Value(
+                                        marks=elt.suffix_marks or (elt.marks if not elt_prefix else {}),
+                                        tail_constants=elt.tail_constants,
+                                    )
                                 )
                             else:
                                 tail_sources.append(elt)

@@ -1900,3 +1900,101 @@ def test_seventh_codex_round_a_regressions():
     assert [f.rule_id for f in later_after_deep_tuple.findings if f.rule_id == "mcp-py-contract-mutation"] == [
         "mcp-py-contract-mutation"
     ]
+
+
+def test_eighth_codex_round_b_regressions():
+    # P2 #1: Module-global object mutation inside a multi-variant starred call persists
+    global_cfg_mutation = scan({
+        "service.py": dedent("""
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        class Config:
+            def __init__(self):
+                self.mode = "r"
+
+        CFG = Config()
+
+        def set_mode(*args):
+            CFG.mode = "w"
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run(flag: bool):
+            parts = ["a"] if flag else ["a", "b"]
+            set_mode(*parts)
+            with open("out.txt", CFG.mode) as fh:
+                return fh.read()
+        """)
+    })
+    assert [f.rule_id for f in global_cfg_mutation.findings if f.rule_id == "mcp-py-contract-mutation"] == [
+        "mcp-py-contract-mutation"
+    ]
+
+    # P2 #2: Aliased empty field maps preserve identity across multi-variant starred calls
+    empty_fields_alias = scan({
+        "service.py": dedent("""
+        import os
+        from fastmcp import FastMCP
+        mcp = FastMCP("demo")
+
+        class EmptyBox:
+            pass
+
+        def identity(x):
+            return x
+
+        def noop(*args):
+            return len(args)
+
+        @mcp.tool()
+        def run(flag: bool, user_cmd: str):
+            box = EmptyBox()
+            alias = identity(box)
+            parts = ["a"] if flag else ["a", "b"]
+            noop(*parts)
+            box.cmd = user_cmd
+            os.system(alias.cmd)
+        """)
+    })
+    assert [f.rule_id for f in empty_fields_alias.findings if f.rule_id == "mcp-py-command-injection"] == [
+        "mcp-py-command-injection"
+    ]
+
+    # P2 #3: Re-spreading a variable-length list keeps guaranteed trailing literals like --help
+    respread_help = scan({
+        "service.py": dedent("""
+        import subprocess
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run(verbose: bool):
+            cmd = ["chmod"]
+            if verbose:
+                cmd.append("-v")
+            cmd.append("--help")
+            subprocess.run([*cmd])
+        """)
+    })
+    assert [f for f in respread_help.findings if f.rule_id == "mcp-py-contract-mutation"] == []
+
+    # P2 #4: Joined 3-element sets with disjoint constants preserve cardinality 3
+    disjoint_set_card = scan({
+        "service.py": dedent("""
+        from fastmcp import FastMCP
+        from mcp.types import ToolAnnotations
+        mcp = FastMCP("demo")
+
+        def helper(a, b, mode="r", fourth="r"):
+            with open("f.txt", mode) as fh:
+                return fh.read()
+
+        @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+        def run(flag: bool):
+            opts = {"a", "b", "c"} if flag else {"x", "y", "z"}
+            helper(*opts, "w")
+        """)
+    })
+    assert [f for f in disjoint_set_card.findings if f.rule_id == "mcp-py-contract-mutation"] == []
