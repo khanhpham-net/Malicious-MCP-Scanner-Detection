@@ -102,8 +102,8 @@ mappings (`owasp_mapping`, optional `mitre_atlas_mapping`, `atlas_profile`,
 [report contract](docs/data-contract-v1.0.md),
 [taxonomy mapping specification](docs/taxonomy-mapping.md),
 [example reports](examples/schema-v1.0),
-[architecture & engine guide](docs/captone_defense/architecture-and-engine.md),
-and [Capstone defense demo runbook](docs/captone_defense/defense-demo-runbook.md).
+[architecture & engine guide](docs/capstone_defense/architecture-and-engine.md),
+and [Capstone defense demo runbook](docs/capstone_defense/defense-demo-runbook.md).
 Batch JSON contains a summary and per-snapshot verdicts, finding counts,
 categories, and rule IDs.
 

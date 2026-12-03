@@ -41,8 +41,8 @@ On Windows, if Semgrep CE hits `socketpair` errors in default temp paths, pass `
 
 ## Architecture & Capstone Defense Docs
 
-- [Architecture & Static Analysis Engine](captone_defense/architecture-and-engine.md) — 5-stage Mermaid flowchart, module-by-module design matching `scanner.py`, 80-rule gap traceability table, anti-FP verification summary, and limitations/threats to validity.
-- [Capstone Defense Live Demo Runbook](captone_defense/defense-demo-runbook.md) — 5–7 minute `mac` TUI script covering clean low-level Python SDK (`official/server-time`), `SIM-100` (`SIM001`/`SIM026` + `SIM076`), `IEU` real malware + `--batch`, and a 100% offline Windows contingency checklist.
+- [Architecture & Static Analysis Engine](capstone_defense/architecture-and-engine.md) — 5-stage Mermaid flowchart, module-by-module design matching `scanner.py`, 80-rule gap traceability table, anti-FP verification summary, and limitations/threats to validity.
+- [Capstone Defense Live Demo Runbook](capstone_defense/defense-demo-runbook.md) — 5–7 minute `mac` TUI script covering clean low-level Python SDK (`official/server-time`), `SIM-100` (`SIM001`/`SIM026` + `SIM076`), `IEU` real malware + `--batch`, and a 100% offline Windows contingency checklist.
 
 ## Legacy v0.1 Compatibility
 

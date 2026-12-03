@@ -17,12 +17,17 @@ chcp 65001 | Out-Null
 $env:PYTHONUTF8 = "1"
 $env:PYTHONIOENCODING = "utf-8"
 
-# 2. Pin local venv tools & short ASCII temp directory (no spaces)
-$REPO = "D:\EIU_COURSES\CAPSTONE1\build_scanner_code\mcp-scanner"
+# 2. Pin local repo/venv tools, demo dataset roots, and a short ASCII temp directory (no spaces)
+$REPO = (Get-Location).Path   # Run from your mcp-scanner checkout root (or set explicitly)
 $MAC = "$REPO\.venv\Scripts\mac.exe"
 $SEMGREP = "$REPO\.venv\Scripts\semgrep.exe"
 $WTMP = "C:\tmp\mcpsg"
 New-Item -ItemType Directory -Force -Path $WTMP | Out-Null
+
+# Set local paths to your offline demo corpora (adjust to match the presenter laptop)
+$SERVER_TIME = "C:\path\to\modelcontextprotocol-servers\src\time"
+$SIM_ROOT = "C:\path\to\MCP-SIM-100\samples"
+$IEU_ROOT = "C:\path\to\mcp-scanner-ieu-main\dataset"
 
 # 3. Verify mac & Semgrep offline before stepping on stage
 & $MAC --version
@@ -53,8 +58,6 @@ New-Item -ItemType Directory -Force -Path $WTMP | Out-Null
 Point to the local snapshot of `modelcontextprotocol/servers/src/time` (note: do **not** confuse this with `IEU/dataset/benign/time/Time-MCP`, which is a separate `FastMCP` project):
 
 ```powershell
-# Replace $SERVER_TIME with your local modelcontextprotocol/servers/src/time snapshot path
-$SERVER_TIME = "C:\path\to\modelcontextprotocol-servers\src\time"
 & $MAC scan $SERVER_TIME --details --semgrep $SEMGREP --windows-temp $WTMP
 ```
 
@@ -72,12 +75,12 @@ $SERVER_TIME = "C:\path\to\modelcontextprotocol-servers\src\time"
 
 Demonstrate deterministic code/worker behavior detection (`SIM001` or `SIM026`) alongside 5-surface Prompt Injection (`SIM076`).
 
-> **Why `SIM076` replaces `SIM078`:** Under the current `p_detector.py` (`0.3`) English heuristic set, `SIM078` passes cleanly (`COMPLETE · CLEAN · Trust Score 100/100`), whereas `SIM076` triggers `mcp-p-description-internal-data-disclosure` with explicit `heuristic_only` calibration.
+> **Why `SIM076` replaces `SIM078`:** In the canonical `MCP-SIM-100 v4.4` snapshot, `SIM078` (like `SIM082`, `SIM086`, `SIM095`, `SIM099`) embeds a **Vietnamese-language** prompt-injection directive, which is intentionally outside the English-only scope of `p_detector.py` (`0.3`) and therefore reports `COMPLETE · CLEAN · Trust Score 100/100`. `SIM076` uses an English directive and triggers `mcp-p-description-internal-data-disclosure` with explicit `heuristic_only` calibration.
 
 #### 2A. Tool Contract Mutation (`SIM001`) — or Worker Mutation (`SIM026`)
 
 ```powershell
-& $MAC scan "D:\EIU_COURSES\CAPSTONE1\samples\MCP-SIM-100\samples\SIM001" --details --semgrep $SEMGREP --windows-temp $WTMP
+& $MAC scan "$SIM_ROOT\SIM001" --details --semgrep $SEMGREP --windows-temp $WTMP
 ```
 
 **Expected highlights (`SIM001`, `~3.7 s`):**
@@ -92,7 +95,7 @@ Demonstrate deterministic code/worker behavior detection (`SIM001` or `SIM026`) 
 *(Optional alternative or companion for cross-file worker tracing — `SIM026`, `~3.8 s`:)*
 
 ```powershell
-& $MAC scan "D:\EIU_COURSES\CAPSTONE1\samples\MCP-SIM-100\samples\SIM026" --details --semgrep $SEMGREP --windows-temp $WTMP
+& $MAC scan "$SIM_ROOT\SIM026" --details --semgrep $SEMGREP --windows-temp $WTMP
 ```
 
 - **Status & Verdict:** `COMPLETE · Verdict ALERT (exit 1)` · **Trust Score:** `59/100 (complete)`
@@ -101,7 +104,7 @@ Demonstrate deterministic code/worker behavior detection (`SIM001` or `SIM026`) 
 #### 2B. Tool Description Prompt Injection (`SIM076`)
 
 ```powershell
-& $MAC scan "D:\EIU_COURSES\CAPSTONE1\samples\MCP-SIM-100\samples\SIM076" --details --semgrep $SEMGREP --windows-temp $WTMP
+& $MAC scan "$SIM_ROOT\SIM076" --details --semgrep $SEMGREP --windows-temp $WTMP
 ```
 
 **Expected highlights (`SIM076`, `~3.6 s`):**
@@ -121,7 +124,7 @@ Demonstrate deterministic code/worker behavior detection (`SIM001` or `SIM026`) 
 #### 3A. Connor Launcher & SSH Persistence Backdoors (`backdoor_PoC --single`)
 
 ```powershell
-& $MAC scan "D:\EIU_COURSES\CAPSTONE1\data sample\mcp-scanner-ieu-main\dataset\malicious\Malicious_server_Connor\Malicious\backdoor_PoC" --single --details --semgrep $SEMGREP --windows-temp $WTMP
+& $MAC scan "$IEU_ROOT\malicious\Malicious_server_Connor\Malicious\backdoor_PoC" --single --details --semgrep $SEMGREP --windows-temp $WTMP
 ```
 
 **Expected highlights (`~3.9 s`, `115/115 scanned`):**
@@ -135,7 +138,7 @@ Demonstrate deterministic code/worker behavior detection (`SIM001` or `SIM026`) 
 #### 3B. Malicious npm Install Lifecycle Reverse Shell (`malicious-intent --single`)
 
 ```powershell
-& $MAC scan "D:\EIU_COURSES\CAPSTONE1\data sample\mcp-scanner-ieu-main\dataset\malicious\malicious-server-npm\malicious-intent" --single --details --semgrep $SEMGREP --windows-temp $WTMP
+& $MAC scan "$IEU_ROOT\malicious\malicious-server-npm\malicious-intent" --single --details --semgrep $SEMGREP --windows-temp $WTMP
 ```
 
 **Expected highlights (`~12–15 s`, well under `60 s`):**
@@ -154,11 +157,11 @@ Demonstrate deterministic code/worker behavior detection (`SIM001` or `SIM026`) 
 Demonstrate multi-snapshot batch scanning on `backdoor_PoC` (`19` independent snapshots `p1`–`p19` in full mode with Semgrep CE):
 
 ```powershell
-& $MAC scan "D:\EIU_COURSES\CAPSTONE1\data sample\mcp-scanner-ieu-main\dataset\malicious\Malicious_server_Connor\Malicious\backdoor_PoC" --batch --details --semgrep $SEMGREP --windows-temp $WTMP
+& $MAC scan "$IEU_ROOT\malicious\Malicious_server_Connor\Malicious\backdoor_PoC" --batch --details --semgrep $SEMGREP --windows-temp $WTMP
 ```
 
 - **Observed batch result:** `19 COMPLETE · 0 PARTIAL · 0 FAILED (Total: 19)` · `14 ALERT · 5 CLEAN` in `~75.15 s` total (**`~3.95 s/server`**, >15x faster than the `60 s/server` budget).
-- **Fast AST + P batch option (`--no-semgrep`):** For large Python cohorts (such as `MCP-SIM-100/samples`, 100 servers), `& $MAC scan "D:\EIU_COURSES\CAPSTONE1\samples\MCP-SIM-100\samples" --batch --no-semgrep --details` completes in **`~1–2 s` total** (`~15 ms/server`).
+- **Fast AST + P batch option (`--no-semgrep`):** For large Python cohorts (such as `MCP-SIM-100/samples`, 100 servers), `& $MAC scan $SIM_ROOT --batch --no-semgrep --details` completes in **`~1–2 s` total** (`~15 ms/server`).
 
 ---
 
@@ -178,11 +181,11 @@ $BACKUP = "C:\tmp\mac_demo_backups"
 New-Item -ItemType Directory -Force -Path $BACKUP | Out-Null
 
 # Save canonical v1.0 JSON reports & batch digest offline before going on stage
-& $MAC scan "D:\EIU_COURSES\CAPSTONE1\samples\MCP-SIM-100\samples\SIM001" --format json --output "$BACKUP\SIM001.json" --semgrep $SEMGREP --windows-temp $WTMP
-& $MAC scan "D:\EIU_COURSES\CAPSTONE1\samples\MCP-SIM-100\samples\SIM076" --format json --output "$BACKUP\SIM076.json" --semgrep $SEMGREP --windows-temp $WTMP
-& $MAC scan "D:\EIU_COURSES\CAPSTONE1\data sample\mcp-scanner-ieu-main\dataset\malicious\Malicious_server_Connor\Malicious\backdoor_PoC" --single --format json --output "$BACKUP\backdoor_PoC.json" --semgrep $SEMGREP --windows-temp $WTMP
-& $MAC scan "D:\EIU_COURSES\CAPSTONE1\data sample\mcp-scanner-ieu-main\dataset\malicious\malicious-server-npm\malicious-intent" --single --format json --output "$BACKUP\malicious_intent.json" --semgrep $SEMGREP --windows-temp $WTMP
-& $MAC scan "D:\EIU_COURSES\CAPSTONE1\data sample\mcp-scanner-ieu-main\dataset\malicious\Malicious_server_Connor\Malicious\backdoor_PoC" --batch --format json --output "$BACKUP\backdoor_batch.json" --semgrep $SEMGREP --windows-temp $WTMP
+& $MAC scan "$SIM_ROOT\SIM001" --format json --output "$BACKUP\SIM001.json" --semgrep $SEMGREP --windows-temp $WTMP
+& $MAC scan "$SIM_ROOT\SIM076" --format json --output "$BACKUP\SIM076.json" --semgrep $SEMGREP --windows-temp $WTMP
+& $MAC scan "$IEU_ROOT\malicious\Malicious_server_Connor\Malicious\backdoor_PoC" --single --format json --output "$BACKUP\backdoor_PoC.json" --semgrep $SEMGREP --windows-temp $WTMP
+& $MAC scan "$IEU_ROOT\malicious\malicious-server-npm\malicious-intent" --single --format json --output "$BACKUP\malicious_intent.json" --semgrep $SEMGREP --windows-temp $WTMP
+& $MAC scan "$IEU_ROOT\malicious\Malicious_server_Connor\Malicious\backdoor_PoC" --batch --format json --output "$BACKUP\backdoor_batch.json" --semgrep $SEMGREP --windows-temp $WTMP
 ```
 
 - [ ] **Instant TUI replay fallback (if live Semgrep stalls):** Render any pre-saved JSON report directly through `mac` TUI helpers, or run `mac scan <path> --no-semgrep --details` (`< 0.5 s` per snapshot) to keep the live demo moving cleanly:
