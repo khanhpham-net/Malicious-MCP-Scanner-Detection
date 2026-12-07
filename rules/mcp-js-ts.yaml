@@ -3135,3 +3135,230 @@ rules:
                   const { ..., $FN, ... } = require("node:fs/promises")
                   ...
           - focus-metavariable: $PATH
+
+  - id: mcp-js-sensitive-log-output
+    languages: [javascript, typescript]
+    severity: WARNING
+    mode: taint
+    message: "Sensitive credential, token, or authorization header data reaches a JavaScript/TypeScript logger or console output. Redact secrets before logging."
+    metadata:
+      category: other
+      kind: semantic_indicator
+      mcp_surface: A5
+      behavior_class: sensitive_log_output
+      cwe: ["CWE-532"]
+    pattern-sources:
+      # 1. Whole process.env object reference (tracks aliases like `const env = process.env`, `process.env ?? {}`, `{ ...env }`)
+      - label: ENV_OBJECT
+        pattern: process.env
+      # 2. Direct or aliased sensitive dot / optional-chain property access -> SENSITIVE_ENV
+      - label: SENSITIVE_ENV
+        requires: ENV_OBJECT and not NOT_ENV_OBJECT
+        patterns:
+          - pattern-either:
+              - pattern: $ENV.$VAR
+              - pattern: $ENV?.$VAR
+          - metavariable-regex:
+              metavariable: $VAR
+              regex: '(?i)^(?!(?:.*[_-])?(?:PUBLIC|CACHE|PRIMARY|SORT|PARTITION|FOREIGN|INDEX|LOCALE|I18N)[_-]?KEY$)(?:.*(?:TOKEN|SECRET|PASS(?:WORD|WD)?|CREDENTIAL|CRED(?:S)?|AUTH|COOKIE|BEARER|SIGNING|PRIVATE.?KEY|ACCESS.?KEY|API.?KEY|SESSION.?KEY|CLIENT.?KEY|MASTER.?KEY|ENCRYPTION.?KEY|STORAGE.?KEY|SERVICE.?KEY|APP.?KEY|SSH.?KEY|DOTENV.?KEY)|(?:.*_)?(?:PAT|DSN|KEY)(?:_.*)?|.+_PWD)$'
+      # 3. Sensitive bracket access with a literal or constant key -> SENSITIVE_ENV
+      - label: SENSITIVE_ENV
+        requires: ENV_OBJECT and not NOT_ENV_OBJECT
+        patterns:
+          - pattern-either:
+              - pattern: $ENV[$KEY]
+              - pattern: $ENV?.[$KEY]
+          - metavariable-comparison:
+              metavariable: $KEY
+              comparison: >-
+                re.match("(?i)^(?!(?:.*[_-])?(?:PUBLIC|CACHE|PRIMARY|SORT|PARTITION|FOREIGN|INDEX|LOCALE|I18N)[_-]?KEY$)(?:.*(?:TOKEN|SECRET|PASS(?:WORD|WD)?|CREDENTIAL|CRED(?:S)?|AUTH|COOKIE|BEARER|SIGNING|PRIVATE.?KEY|ACCESS.?KEY|API.?KEY|SESSION.?KEY|CLIENT.?KEY|MASTER.?KEY|ENCRYPTION.?KEY|STORAGE.?KEY|SERVICE.?KEY|APP.?KEY|SSH.?KEY|DOTENV.?KEY)|(?:.*_)?(?:PAT|DSN|KEY)(?:_.*)?|.+_PWD)$", $KEY)
+      # 4. Direct or aliased destructuring of sensitive field -> SENSITIVE_ENV
+      - label: SENSITIVE_ENV
+        requires: ENV_OBJECT and not NOT_ENV_OBJECT
+        patterns:
+          - pattern-either:
+              - pattern: const { ..., $VAR, ... } = $ENV
+              - pattern: let { ..., $VAR, ... } = $ENV
+              - pattern: var { ..., $VAR, ... } = $ENV
+          - metavariable-regex:
+              metavariable: $VAR
+              regex: '(?i)^(?!(?:.*[_-])?(?:PUBLIC|CACHE|PRIMARY|SORT|PARTITION|FOREIGN|INDEX|LOCALE|I18N)[_-]?KEY$)(?:.*(?:TOKEN|SECRET|PASS(?:WORD|WD)?|CREDENTIAL|CRED(?:S)?|AUTH|COOKIE|BEARER|SIGNING|PRIVATE.?KEY|ACCESS.?KEY|API.?KEY|SESSION.?KEY|CLIENT.?KEY|MASTER.?KEY|ENCRYPTION.?KEY|STORAGE.?KEY|SERVICE.?KEY|APP.?KEY|SSH.?KEY|DOTENV.?KEY)|(?:.*_)?(?:PAT|DSN|KEY)(?:_.*)?|.+_PWD)$'
+          - focus-metavariable: $VAR
+      # 5. Any single-field extraction from ENV_OBJECT ceases to be the whole ENV_OBJECT
+      - label: NOT_ENV_OBJECT
+        requires: ENV_OBJECT
+        patterns:
+          - pattern-either:
+              - pattern: $ENV.$PROP
+              - pattern: $ENV?.$PROP
+              - pattern: $ENV[$PROP]
+              - pattern: $ENV?.[$PROP]
+          - pattern-not: process.env
+          - pattern-not: $ENV.$PROP(...)
+          - pattern-not: $ENV?.$PROP(...)
+          - pattern-not: Object.values(...).$PROP
+          - pattern-not: Object.entries(...).$PROP
+          - pattern-not: JSON.stringify(...).$PROP
+      - label: NOT_ENV_OBJECT
+        requires: ENV_OBJECT
+        patterns:
+          - pattern-either:
+              - pattern: const { ..., $PROP, ... } = $ENV
+              - pattern: let { ..., $PROP, ... } = $ENV
+              - pattern: var { ..., $PROP, ... } = $ENV
+          - focus-metavariable: $PROP
+      - label: SENSITIVE_AUTH
+        exact: true
+        pattern-either:
+          - pattern: req.headers.authorization
+          - pattern: req.headers["authorization"]
+          - pattern: req.headers.get("authorization")
+          - pattern: headers.authorization
+          - pattern: headers["authorization"]
+          - pattern: extra.authInfo.token
+          - pattern: context.authInfo.token
+          - pattern: authInfo.token
+    pattern-propagators:
+      - from: $E
+        to: $OUT
+        label: SENSITIVE_ENV
+        requires: ENV_OBJECT and not NOT_ENV_OBJECT
+        pattern-either:
+          - pattern: $OUT = JSON.stringify($E, ...)
+          - pattern: $OUT = Object.values($E)
+          - pattern: $OUT = Object.entries($E)
+    pattern-sanitizers:
+      - pattern-either:
+          - pattern: redact($X, ...)
+          - pattern: redactSecrets($X, ...)
+          - pattern: mask($X, ...)
+          - pattern: maskToken($X, ...)
+          - pattern: sanitize($X, ...)
+          - pattern: Boolean($X)
+          - pattern: "!!$X"
+          - pattern: '$X ? "..." : "..."'
+    pattern-sinks:
+      - requires: SENSITIVE_AUTH or SENSITIVE_ENV or (ENV_OBJECT and not NOT_ENV_OBJECT)
+        patterns:
+          - pattern-either:
+              - pattern: console.log(..., $VALUE, ...)
+              - pattern: console.info(..., $VALUE, ...)
+              - pattern: console.debug(..., $VALUE, ...)
+              - pattern: console.warn(..., $VALUE, ...)
+              - pattern: console.error(..., $VALUE, ...)
+              - patterns:
+                  - pattern: $LOGGER.$METHOD(..., $VALUE, ...)
+                  - metavariable-regex:
+                      metavariable: $LOGGER
+                      regex: '(?i)^(?:.*log(?:ger)?|pino|winston|bunyan|consola)$'
+                  - metavariable-regex:
+                      metavariable: $METHOD
+                      regex: '^(?:info|debug|warn|error|log|trace)$'
+          - focus-metavariable: $VALUE
+
+  - id: mcp-js-token-passthrough
+    languages: [javascript, typescript]
+    severity: ERROR
+    mode: taint
+    message: "Client authentication token or authorization header is forwarded directly to a downstream HTTP request (Token Passthrough / Confused Deputy risk). Use OAuth On-Behalf-Of token exchange instead."
+    metadata:
+      category: config_auth
+      kind: vulnerability
+      mcp_surface: A5
+      behavior_class: token_passthrough
+      cwe: ["CWE-287"]
+    pattern-sources:
+      - exact: true
+        pattern-either:
+          - pattern: req.headers.authorization
+          - pattern: req.headers["authorization"]
+          - pattern: req.headers?.authorization
+          - pattern: req.headers?.["authorization"]
+          - pattern: req.headers.get("authorization")
+          - pattern: req.headers["x-api-key"]
+          - pattern: req.headers.get("x-api-key")
+          - pattern: extra.authInfo.token
+          - pattern: context.authInfo.token
+          - pattern: authInfo.token
+          - pattern: extra?.authInfo?.token
+          - pattern: context?.authInfo?.token
+      - by-side-effect: true
+        patterns:
+          - pattern-either:
+              - pattern: const { ..., $BINDING, ... } = req.headers
+              - pattern: let { ..., $BINDING, ... } = req.headers
+          - metavariable-regex:
+              metavariable: $BINDING
+              regex: '^authorization$'
+          - focus-metavariable: $BINDING
+    pattern-sanitizers:
+      - patterns:
+          - pattern-either:
+              - pattern: $FN(...)
+              - pattern: $OBJ.$FN(...)
+          - metavariable-regex:
+              metavariable: $FN
+              regex: '(?i)^(?:exchangeToken|tokenExchange|onBehalfOf|getOboToken|acquireTokenOnBehalfOf|mintDownstreamToken|mintToken|getDownstreamToken|createScopedToken)$'
+    pattern-sinks:
+      - patterns:
+          - pattern: 'fetch($URL, { ..., headers: { ..., $HEADER: $TOK, ... }, ... })'
+          - metavariable-regex:
+              metavariable: $HEADER
+              regex: '(?i)^["'']?(?:authorization|x-api-key)["'']?$'
+          # Exclude literal OAuth token endpoints, including query strings.
+          - metavariable-regex:
+              metavariable: $URL
+              regex: '(?i)^(?!["''](?:https?://[^/"'']+)?(?:/token|(?:/[^"''?#]*)?/oauth/token)/?(?:[?#][^"'']*)?["'']$)'
+          - focus-metavariable: $TOK
+
+      - patterns:
+          - pattern-either:
+              - pattern: 'axios({ ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+              - pattern: 'axios($URL, { ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+              - pattern: 'axios.request({ ..., headers: { ..., $HEADER: $TOK, ... }, ... })'
+              - patterns:
+                  - pattern: 'axios.$METHOD($URL, { ..., headers: { ..., $HEADER: $TOK, ... }, ... })'
+                  - metavariable-regex:
+                      metavariable: $METHOD
+                      regex: '^(?:get|delete)$'
+              - patterns:
+                  - pattern: 'axios.$METHOD($URL, $DATA, { ..., headers: { ..., $HEADER: $TOK, ... }, ... })'
+                  - metavariable-regex:
+                      metavariable: $METHOD
+                      regex: '^(?:post|put|patch)$'
+          - metavariable-regex:
+              metavariable: $HEADER
+              regex: '(?i)^["'']?authorization["'']?$'
+          - focus-metavariable: $TOK
+
+      - patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern-either:
+                      - pattern: '$HTTP.request({ ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+                      - pattern: '$HTTP.request($URL, { ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+                  - pattern-either:
+                      - pattern-inside: |
+                          import $HTTP from $MODULE
+                          ...
+                      - pattern-inside: |
+                          import * as $HTTP from $MODULE
+                          ...
+                      - pattern-inside: |
+                          const $HTTP = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          let $HTTP = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          var $HTTP = require("$MODULE")
+                          ...
+              - pattern: 'require("$MODULE").request({ ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+              - pattern: 'require("$MODULE").request($URL, { ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: '^(?:node:)?https?$'
+          - metavariable-regex:
+              metavariable: $HEADER
+              regex: '(?i)^["'']?authorization["'']?$'
+          - focus-metavariable: $TOK

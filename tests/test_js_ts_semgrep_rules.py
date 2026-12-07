@@ -1511,3 +1511,169 @@ class RealJsTsSemgrepRuleTests(unittest.TestCase):
             [],
             f"Unexpected JS path traversal FP on guarded/safe calls: {hn_res.findings}",
         )
+
+    def test_sensitive_log_output_reports_credentials_and_skips_safe_logging(self) -> None:
+        fixtures = {
+            "logging.ts": """\
+import pino from "pino";
+const appLogger = pino();
+export function report(req: any, extra: any, context: any, authInfo: any, headers: any) {
+  const env = process.env;
+  const { SESSION_TOKEN } = env;
+  const dump = JSON.stringify(env);
+  const values = Object.values(env);
+  const entries = Object.entries(env);
+  console.log(env.NODE_ENV, env); // finding
+  console.info(dump); // finding
+  console.debug(values); // finding
+  console.warn(entries); // finding
+  console.error(JSON.stringify(process.env)); // finding
+  appLogger.info({ SESSION_TOKEN, label: "fixture-log-literal" }); // finding
+  appLogger.debug(env?.["API_KEY"]); // finding
+  appLogger.warn(req.headers.authorization); // finding
+  appLogger.error(req.headers["authorization"]); // finding
+  appLogger.log(req.headers.get("authorization")); // finding
+  appLogger.trace(extra.authInfo.token); // finding
+  console.log(headers.authorization); // finding
+  console.log(headers["authorization"]); // finding
+  console.log(context.authInfo.token); // finding
+  console.log(authInfo.token); // finding
+  console.info(process.env.NODE_ENV, process.env.PORT, process.env.PUBLIC_KEY);
+  console.log(env["CACHE_KEY"], env?.PRIMARY_KEY);
+  const { PORT } = env;
+  console.info(PORT, JSON.stringify(env.NODE_ENV));
+  console.log(redact(process.env.API_TOKEN));
+  appLogger.debug(redactSecrets(env));
+  appLogger.debug(mask(req.headers.authorization), maskToken(extra.authInfo.token));
+  console.info(sanitize(context.authInfo.token));
+  console.log(Boolean(process.env.API_KEY), !!req.headers.authorization);
+  appLogger.info(req.headers.authorization ? "token present" : "token absent");
+  console.log(req.headers.authorization ? req.headers.authorization : "missing"); // finding
+  const metrics = getMetrics();
+  metrics.log(req.headers.authorization);
+}
+""",
+            "logging.js": """\
+const winston = require("winston");
+function report(req) {
+  const secret = process.env.DATABASE_PASSWORD;
+  winston.debug({ secret }); // finding
+  winston.warn(req.headers.authorization); // finding
+  console.error(Object.entries(process.env)); // finding
+  winston.info(Boolean(secret), maskToken(req.headers.authorization));
+  console.debug(process.env["PUBLIC_KEY"]);
+}
+module.exports = report;
+""",
+        }
+        findings = self._scan_marked_js_ts_fixtures(fixtures, "mcp-js-sensitive-log-output")
+        for finding in findings:
+            self.assertEqual(finding.kind, "semantic_indicator")
+            self.assertEqual(finding.category, "other")
+            self.assertEqual(finding.severity, "medium")
+            self.assertEqual(finding.mcp_surface, "A5")
+            self.assertEqual(finding.owasp_mapping.primary_id, "MCP01:2025")
+            self.assertEqual(finding.owasp_mapping.secondary_ids, ("MCP08:2025",))
+            self.assertEqual(finding.cwe_ids, ["CWE-532"])
+            self.assertTrue(finding.redacted_evidence.secrets_redacted)
+            self.assertNotIn("fixture-log-literal", json.dumps(finding.to_dict()))
+
+    def test_token_passthrough_reports_auth_headers_and_skips_token_exchange(self) -> None:
+        fixtures = {
+            "forwarding.ts": """\
+import axios from "axios";
+import * as nodeHttp from "node:http";
+import tlsHttp from "https";
+export async function forward(req: any, extra: any, context: any, authInfo: any) {
+  const url = "/resource";
+  const token = extra.authInfo.token;
+  fetch(url, { headers: { Authorization: `Bearer ${token}` } }); // finding
+  fetch(url, { headers: { authorization: "Bearer " + context.authInfo.token } }); // finding
+  fetch(url, { headers: { "Authorization": req.headers.authorization } }); // finding
+  fetch(url, { headers: { 'authorization': req.headers?.authorization } }); // finding
+  fetch(url, { headers: { "X-API-Key": req.headers.get("x-api-key") } }); // finding
+  fetch(url, { headers: { "X-API-Key": req.headers["x-api-key"] } }); // finding
+  axios({ url, headers: { "authorization": req.headers["authorization"] } }); // finding
+  axios(url, { headers: { Authorization: req.headers?.["authorization"] } }); // finding
+  axios.get(url, { headers: { Authorization: req.headers.get("authorization") } }); // finding
+  axios.post(url, {}, { headers: { authorization: extra?.authInfo?.token } }); // finding
+  axios.put(url, {}, { headers: { "Authorization": context?.authInfo?.token } }); // finding
+  axios.patch(url, {}, { headers: { "authorization": authInfo.token } }); // finding
+  axios.delete(url, { headers: { Authorization: token } }); // finding
+  axios.request({ url, headers: { Authorization: token } }); // finding
+  nodeHttp.request({ port: 80, headers: { Authorization: token } }); // finding
+  tlsHttp.request(url, { headers: { authorization: token } }, onResponse); // finding
+
+  const exchanged = await exchangeToken(token);
+  const obo = await issuer.acquireTokenOnBehalfOf(token);
+  fetch(url, { headers: { Authorization: `Bearer ${exchanged}` } });
+  axios.get(url, { headers: { authorization: obo.accessToken } });
+  fetch("/token", { headers: { Authorization: token } });
+  fetch('https://issuer.invalid/tenant/oauth/token?scope=read', { headers: { Authorization: token } });
+  fetch("/token/settings", { headers: { Authorization: token } }); // finding
+  fetch(url, { headers: { Authorization: process.env.SERVICE_TOKEN }, body: token });
+  fetch(url, { headers: { Authorization: "static", "X-Custom": token } });
+  axios.post(url, { headers: { Authorization: token } });
+  const proxyClient = makeRpcClient();
+  proxyClient.request({ headers: { Authorization: token } });
+}
+""",
+            "forwarding.js": """\
+const httpClient = require("http");
+const httpsClient = require("node:https");
+function forward(req) {
+  const { authorization } = req.headers;
+  httpClient.request({ headers: {
+    Authorization: authorization, // finding
+  } });
+  httpsClient.request("/resource", { headers: { "authorization": authorization } }); // finding
+  require("https").request({ headers: { Authorization: authorization } }); // finding
+  const scoped = mintDownstreamToken(authorization);
+  httpClient.request({ headers: { Authorization: scoped } });
+}
+function forwardWithLet(req) {
+  let { authorization } = req.headers;
+  fetch("/resource", { headers: { Authorization: authorization } }); // finding
+  authorization = "fixture-service-token";
+  fetch("/resource", { headers: { Authorization: authorization } });
+}
+function forwardNonAuth(req) {
+  const { accept } = req.headers;
+  fetch("/resource", { headers: { Authorization: accept } });
+}
+module.exports = { forward, forwardWithLet, forwardNonAuth };
+""",
+        }
+        findings = self._scan_marked_js_ts_fixtures(fixtures, "mcp-js-token-passthrough")
+        for finding in findings:
+            self.assertEqual(finding.kind, "vulnerability")
+            self.assertEqual(finding.category, "config_auth")
+            self.assertEqual(finding.severity, "high")
+            self.assertEqual(finding.mcp_surface, "A5")
+            self.assertEqual(finding.owasp_mapping.primary_id, "MCP07:2025")
+            self.assertEqual(finding.cwe_ids, ["CWE-287"])
+            span = finding.sink_span
+            line = fixtures[span.path].splitlines()[span.start_line - 1]
+            self.assertRegex(
+                line[: span.start_col - 1],
+                r"""(?i)(?:authorization["']?|["']x-api-key["']):\s*$""",
+            )
+
+    def _scan_marked_js_ts_fixtures(self, fixtures: dict[str, str], rule_id: str):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for filename, source in fixtures.items():
+                (root / filename).write_text(source, encoding="utf-8")
+            result = self._scan_dir(root, [JS_TS_RULES])
+
+        self.assertEqual(result.status, "complete", result.diagnostics)
+        findings = [f for f in result.findings if f.rule_id == rule_id]
+        expected = {
+            (path, line_number)
+            for path, source in fixtures.items()
+            for line_number, line in enumerate(source.splitlines(), start=1)
+            if line.endswith("// finding")
+        }
+        actual = {(f.sink_span.path, f.sink_span.start_line) for f in findings}
+        self.assertEqual(actual, expected)
+        return findings
