@@ -972,6 +972,176 @@ class ScanPipelineTests(unittest.TestCase):
         self.assertEqual(enriched["mcp-js-child-process-exec"].owasp_mapping.primary_id, "MCP05:2025")
         self.assertEqual(enriched["mcp-js-sensitive-fs-capability"].owasp_mapping.status, "not_applicable")
 
+    def test_find_runtime_imported_test_paths_python_imports_and_transitive_bfs(self) -> None:
+        from mcp_scanner.scanner import _find_runtime_imported_test_paths
+        from mcp_scanner.source_inventory import collect_source_inventory
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "mypkg" / "tests").mkdir(parents=True)
+            (root / "tests" / "pkg").mkdir(parents=True)
+
+            # Production files (root and src/ layout) with SyntaxWarning-triggering regex literal
+            (root / "server.py").write_text(
+                'PAT = "\\d+"\n'
+                "from tests.helper import fetch\n"
+                "from tests import submod\n"
+                "import tests.pkg\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "mypkg" / "app.py").write_text(
+                "from mypkg.tests.src_helper import run_src\n"
+                "from ..tests.src_level import src_fn\n"
+                "from ...tests.rel_from_src import rel_fn\n",
+                encoding="utf-8",
+            )
+            (root / "src" / "mypkg" / "__init__.py").write_text("", encoding="utf-8")
+            (root / "src" / "mypkg" / "tests" / "src_helper.py").write_text("def run_src(): pass\n", encoding="utf-8")
+            (root / "src" / "tests").mkdir(parents=True)
+            (root / "src" / "tests" / "src_level.py").write_text("def src_fn(): pass\n", encoding="utf-8")
+            (root / "tests" / "rel_from_src.py").write_text("def rel_fn(): pass\n", encoding="utf-8")
+
+            # Transitive chain: server.py -> tests/helper.py -> tests/deep.py -> tests/leaf.py -> tests/helper.py (cycle)
+            (root / "tests" / "helper.py").write_text(
+                "from . import deep\n"
+                "def fetch(): pass\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "deep.py").write_text(
+                "from tests.leaf import leaf_fn\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "leaf.py").write_text(
+                "from .helper import fetch\n"
+                "def leaf_fn(): pass\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "submod.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "tests" / "pkg" / "__init__.py").write_text(
+                "from .pkg_child import c\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "pkg" / "pkg_child.py").write_text("c = 1\n", encoding="utf-8")
+
+            # Unreferenced test files (must NOT be protected even if one imports another or has SyntaxError)
+            (root / "tests" / "test_client.py").write_text(
+                "from .unreferenced_helper import x\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "unreferenced_helper.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "tests" / "broken_syntax.py").write_text("def broken(:\n", encoding="utf-8")
+
+            # Transitive JS/TS closure: src/index.ts -> tests/entry.ts -> tests/js_leaf.ts
+            (root / "src" / "index.ts").write_text("import { a } from '../tests/entry';\n", encoding="utf-8")
+            (root / "tests" / "entry.ts").write_text("import { b } from './js_leaf';\nexport const a = b;\n", encoding="utf-8")
+            (root / "tests" / "js_leaf.ts").write_text("export const b = 1;\n", encoding="utf-8")
+            (root / "tests" / "unused.spec.ts").write_text("import { b } from './unused_dep';\n", encoding="utf-8")
+            (root / "tests" / "unused_dep.ts").write_text("export const b = 1;\n", encoding="utf-8")
+
+            inv = collect_source_inventory(root)
+            protected = _find_runtime_imported_test_paths(inv)
+
+        self.assertEqual(
+            protected,
+            {
+                "tests/helper.py",
+                "tests/deep.py",
+                "tests/leaf.py",
+                "tests/submod.py",
+                "tests/pkg/__init__.py",
+                "tests/pkg/pkg_child.py",
+                "src/tests/src_level.py",
+                "tests/rel_from_src.py",
+                "src/mypkg/tests/src_helper.py",
+                "tests/entry.ts",
+                "tests/js_leaf.ts",
+            },
+        )
+        self.assertNotIn("tests/test_client.py", protected)
+        self.assertNotIn("tests/unreferenced_helper.py", protected)
+        self.assertNotIn("tests/unused.spec.ts", protected)
+        self.assertNotIn("tests/unused_dep.ts", protected)
+
+    def test_python_runtime_imported_test_vs_unimported_test_demotion_pipeline_mocked(self) -> None:
+        import subprocess
+        from mcp_scanner.scanner import _TEST_SINK_DEMOTION_LIMITATION
+
+        def fake_semgrep(results_by_path):
+            def _runner(cmd, *, cwd, env, stdin, stdout, stderr, timeout, check):
+                scanned = [p for p in results_by_path if (Path(cwd) / p).is_file()]
+                payload = {
+                    "version": "1.183.0",
+                    "paths": {"scanned": scanned, "skipped": []},
+                    "errors": [],
+                    "results": [
+                        {
+                            "check_id": "mcp-py-auth-verify-disabled",
+                            "path": p,
+                            "start": {"line": 3, "col": 12},
+                            "end": {"line": 3, "col": 52},
+                            "extra": {"severity": "ERROR", "message": "TLS verify disabled."},
+                        }
+                        for p in scanned
+                    ],
+                }
+                stdout.write(json.dumps(payload).encode("utf-8"))
+                stdout.flush()
+                return subprocess.CompletedProcess(cmd, 0)
+            return _runner
+
+        # Case 1: production server.py imports tests/helper.py -> NOT demoted (high/pending/fail)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "server.py").write_text(
+                "from tests.helper import fetch\n\ndef ok():\n    return fetch()\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "helper.py").write_text(
+                "import requests\ndef fetch():\n    return requests.get('https://example.invalid', verify=False)\n",
+                encoding="utf-8",
+            )
+            with (
+                patch("mcp_scanner.semgrep_adapter._resolve_semgrep_executable", return_value="semgrep.exe"),
+                patch("mcp_scanner.semgrep_adapter.subprocess.run", side_effect=fake_semgrep(["tests/helper.py"])),
+            ):
+                rep_imported = run_scan(root, rules=[PY_RULES], enable_sca=False)
+
+        self.assertEqual(rep_imported.scan_status, "complete", rep_imported.diagnostics)
+        self.assertEqual(rep_imported.policy_status, "fail")
+        self.assertEqual(rep_imported.exit_code, 1)
+        hits = [f for f in rep_imported.findings if f.rule_id == "mcp-py-auth-verify-disabled"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].severity, "high")
+        self.assertEqual(hits[0].review_status, "pending")
+        self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, hits[0].limitations)
+
+        # Case 2: unimported tests/test_client.py -> demoted (low/heuristic_only/not_required/pass)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "server.py").write_text("def ok():\n    return 1\n", encoding="utf-8")
+            (root / "tests" / "test_client.py").write_text(
+                "import requests\ndef test_tls():\n    return requests.get('https://example.invalid', verify=False)\n",
+                encoding="utf-8",
+            )
+            with (
+                patch("mcp_scanner.semgrep_adapter._resolve_semgrep_executable", return_value="semgrep.exe"),
+                patch("mcp_scanner.semgrep_adapter.subprocess.run", side_effect=fake_semgrep(["tests/test_client.py"])),
+            ):
+                rep_unimported = run_scan(root, rules=[PY_RULES], enable_sca=False)
+
+        self.assertEqual(rep_unimported.scan_status, "complete", rep_unimported.diagnostics)
+        self.assertEqual(rep_unimported.policy_status, "pass")
+        self.assertEqual(rep_unimported.exit_code, 0)
+        demoted = [f for f in rep_unimported.findings if f.rule_id == "mcp-py-auth-verify-disabled"]
+        self.assertEqual(len(demoted), 1)
+        self.assertEqual(demoted[0].severity, "low")
+        self.assertEqual(demoted[0].evidence_strength, "heuristic_only")
+        self.assertEqual(demoted[0].confidence, 0.45)
+        self.assertEqual(demoted[0].review_status, "not_required")
+        self.assertIn(_TEST_SINK_DEMOTION_LIMITATION, demoted[0].limitations)
+
 
 @unittest.skipUnless(SEMGREP, "set MCP_SCANNER_TEST_SEMGREP to run real Semgrep pipeline tests")
 class RealSemgrepPipelineTests(unittest.TestCase):
@@ -1380,3 +1550,65 @@ class RealSemgrepPipelineTests(unittest.TestCase):
         for hit in ep_hits:
             self.assertEqual(hit.severity, "high")
             self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, hit.limitations)
+
+    def test_python_runtime_imported_test_prevents_demotion_while_unimported_demotes_end_to_end(self) -> None:
+        from mcp_scanner.scanner import _TEST_SINK_DEMOTION_LIMITATION
+
+        # 1. Production server.py imports tests/helper.py -> mcp-py-auth-verify-disabled NOT demoted
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "server.py").write_text(
+                "from tests.helper import fetch\n\ndef run():\n    return fetch()\n",
+                encoding="utf-8",
+            )
+            (root / "tests" / "helper.py").write_text(
+                "import requests\n"
+                "def fetch():\n"
+                "    return requests.get('https://example.invalid', verify=False)\n",
+                encoding="utf-8",
+            )
+            rep_imported = run_scan(
+                root,
+                rules=[PY_RULES, JS_TS_RULES],
+                semgrep=SEMGREP,
+                windows_temp=Path(WINDOWS_TEMP) if WINDOWS_TEMP else None,
+            )
+
+        self.assertEqual(rep_imported.scan_status, "complete", rep_imported.diagnostics)
+        self.assertEqual(rep_imported.policy_status, "fail")
+        self.assertEqual(rep_imported.exit_code, 1)
+        hits = [f for f in rep_imported.findings if f.rule_id == "mcp-py-auth-verify-disabled"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].severity, "high")
+        self.assertEqual(hits[0].review_status, "pending")
+        self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, hits[0].limitations)
+
+        # 2. Unimported tests/test_client.py -> demoted cleanly (low/heuristic_only/not_required/pass)
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "server.py").write_text("def run():\n    return 'ok'\n", encoding="utf-8")
+            (root / "tests" / "test_client.py").write_text(
+                "import requests\n"
+                "def test_client():\n"
+                "    return requests.get('https://example.invalid', verify=False)\n",
+                encoding="utf-8",
+            )
+            rep_unimported = run_scan(
+                root,
+                rules=[PY_RULES, JS_TS_RULES],
+                semgrep=SEMGREP,
+                windows_temp=Path(WINDOWS_TEMP) if WINDOWS_TEMP else None,
+            )
+
+        self.assertEqual(rep_unimported.scan_status, "complete", rep_unimported.diagnostics)
+        self.assertEqual(rep_unimported.policy_status, "pass")
+        self.assertEqual(rep_unimported.exit_code, 0)
+        demoted = [f for f in rep_unimported.findings if f.rule_id == "mcp-py-auth-verify-disabled"]
+        self.assertEqual(len(demoted), 1)
+        self.assertEqual(demoted[0].severity, "low")
+        self.assertEqual(demoted[0].evidence_strength, "heuristic_only")
+        self.assertEqual(demoted[0].confidence, 0.45)
+        self.assertEqual(demoted[0].review_status, "not_required")
+        self.assertIn(_TEST_SINK_DEMOTION_LIMITATION, demoted[0].limitations)

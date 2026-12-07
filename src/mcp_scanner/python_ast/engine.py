@@ -337,7 +337,12 @@ class Frame:
             limits.append("The MCP constructor import is unverified; the handler's static behavior was inspected.")
         possible = any(step.edge_kind == "possible" for step in trace)
         confidence = 0.65 if possible else (0.85 if severity == "high" else 0.7)
-        mcp_surface = "A3" if behavior == "audit_logging_disabled" else (("A4" if category == "M" else "A5") if reg else "A3")
+        if behavior == "audit_logging_disabled":
+            mcp_surface = "A3"
+        elif behavior == "token_passthrough":
+            mcp_surface = "A5"
+        else:
+            mcp_surface = ("A4" if category == "M" else "A5") if reg else "A3"
         owasp_kwargs = {"owasp_mapping": _DEFAULT_OWASP[behavior]} if behavior in _DEFAULT_OWASP else {}
         finding = Finding(fid, group, server, component, rid, "0.5", "python_ast", kind, category,
             severity, "traced_or_grounded", confidence,

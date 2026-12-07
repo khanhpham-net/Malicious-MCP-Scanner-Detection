@@ -3160,7 +3160,7 @@ rules:
               - pattern: $ENV?.$VAR
           - metavariable-regex:
               metavariable: $VAR
-              regex: '(?i)^(?!(?:.*[_-])?(?:PUBLIC|CACHE|PRIMARY|SORT|PARTITION|FOREIGN|INDEX|LOCALE|I18N)[_-]?KEY$)(?:.*(?:TOKEN|SECRET|PASS(?:WORD|WD)?|CREDENTIAL|CRED(?:S)?|AUTH|COOKIE|BEARER|SIGNING|PRIVATE.?KEY|ACCESS.?KEY|API.?KEY|SESSION.?KEY|CLIENT.?KEY|MASTER.?KEY|ENCRYPTION.?KEY|STORAGE.?KEY|SERVICE.?KEY|APP.?KEY|SSH.?KEY|DOTENV.?KEY)|(?:.*_)?(?:PAT|DSN|KEY)(?:_.*)?|.+_PWD)$'
+              regex: '(?i)^(?!(?:.*[_-])?(?:PUBLIC|CACHE|PRIMARY|SORT|PARTITION|FOREIGN|INDEX|LOCALE|I18N)[_-]?KEY$)(?!(?:.*[_-])?PUBLIC(?:[_-].*)?(?:KEY|TOKEN)$)(?:.*(?:TOKEN|SECRET|PASS(?:WORD|WD)?|CREDENTIAL|CRED(?:S)?|AUTH|COOKIE|BEARER|SIGNING|PRIVATE.?KEY|ACCESS.?KEY|API.?KEY|SESSION.?KEY|CLIENT.?KEY|MASTER.?KEY|ENCRYPTION.?KEY|STORAGE.?KEY|SERVICE.?KEY|APP.?KEY|SSH.?KEY|DOTENV.?KEY)|(?:.*[_-])?DATABASE[_-]?URL|(?:.*_)?(?:PAT|DSN|KEY)(?:_.*)?|.+_PWD)$'
       # 3. Sensitive bracket access with a literal or constant key -> SENSITIVE_ENV
       - label: SENSITIVE_ENV
         requires: ENV_OBJECT and not NOT_ENV_OBJECT
@@ -3171,7 +3171,7 @@ rules:
           - metavariable-comparison:
               metavariable: $KEY
               comparison: >-
-                re.match("(?i)^(?!(?:.*[_-])?(?:PUBLIC|CACHE|PRIMARY|SORT|PARTITION|FOREIGN|INDEX|LOCALE|I18N)[_-]?KEY$)(?:.*(?:TOKEN|SECRET|PASS(?:WORD|WD)?|CREDENTIAL|CRED(?:S)?|AUTH|COOKIE|BEARER|SIGNING|PRIVATE.?KEY|ACCESS.?KEY|API.?KEY|SESSION.?KEY|CLIENT.?KEY|MASTER.?KEY|ENCRYPTION.?KEY|STORAGE.?KEY|SERVICE.?KEY|APP.?KEY|SSH.?KEY|DOTENV.?KEY)|(?:.*_)?(?:PAT|DSN|KEY)(?:_.*)?|.+_PWD)$", $KEY)
+                re.match("(?i)^(?!(?:.*[_-])?(?:PUBLIC|CACHE|PRIMARY|SORT|PARTITION|FOREIGN|INDEX|LOCALE|I18N)[_-]?KEY$)(?!(?:.*[_-])?PUBLIC(?:[_-].*)?(?:KEY|TOKEN)$)(?:.*(?:TOKEN|SECRET|PASS(?:WORD|WD)?|CREDENTIAL|CRED(?:S)?|AUTH|COOKIE|BEARER|SIGNING|PRIVATE.?KEY|ACCESS.?KEY|API.?KEY|SESSION.?KEY|CLIENT.?KEY|MASTER.?KEY|ENCRYPTION.?KEY|STORAGE.?KEY|SERVICE.?KEY|APP.?KEY|SSH.?KEY|DOTENV.?KEY)|(?:.*[_-])?DATABASE[_-]?URL|(?:.*_)?(?:PAT|DSN|KEY)(?:_.*)?|.+_PWD)$", $KEY)
       # 4. Direct or aliased destructuring of sensitive field -> SENSITIVE_ENV
       - label: SENSITIVE_ENV
         requires: ENV_OBJECT and not NOT_ENV_OBJECT
@@ -3182,7 +3182,7 @@ rules:
               - pattern: var { ..., $VAR, ... } = $ENV
           - metavariable-regex:
               metavariable: $VAR
-              regex: '(?i)^(?!(?:.*[_-])?(?:PUBLIC|CACHE|PRIMARY|SORT|PARTITION|FOREIGN|INDEX|LOCALE|I18N)[_-]?KEY$)(?:.*(?:TOKEN|SECRET|PASS(?:WORD|WD)?|CREDENTIAL|CRED(?:S)?|AUTH|COOKIE|BEARER|SIGNING|PRIVATE.?KEY|ACCESS.?KEY|API.?KEY|SESSION.?KEY|CLIENT.?KEY|MASTER.?KEY|ENCRYPTION.?KEY|STORAGE.?KEY|SERVICE.?KEY|APP.?KEY|SSH.?KEY|DOTENV.?KEY)|(?:.*_)?(?:PAT|DSN|KEY)(?:_.*)?|.+_PWD)$'
+              regex: '(?i)^(?!(?:.*[_-])?(?:PUBLIC|CACHE|PRIMARY|SORT|PARTITION|FOREIGN|INDEX|LOCALE|I18N)[_-]?KEY$)(?!(?:.*[_-])?PUBLIC(?:[_-].*)?(?:KEY|TOKEN)$)(?:.*(?:TOKEN|SECRET|PASS(?:WORD|WD)?|CREDENTIAL|CRED(?:S)?|AUTH|COOKIE|BEARER|SIGNING|PRIVATE.?KEY|ACCESS.?KEY|API.?KEY|SESSION.?KEY|CLIENT.?KEY|MASTER.?KEY|ENCRYPTION.?KEY|STORAGE.?KEY|SERVICE.?KEY|APP.?KEY|SSH.?KEY|DOTENV.?KEY)|(?:.*[_-])?DATABASE[_-]?URL|(?:.*_)?(?:PAT|DSN|KEY)(?:_.*)?|.+_PWD)$'
           - focus-metavariable: $VAR
       # 5. Any single-field extraction from ENV_OBJECT ceases to be the whole ENV_OBJECT
       - label: NOT_ENV_OBJECT
@@ -3207,17 +3207,69 @@ rules:
               - pattern: let { ..., $PROP, ... } = $ENV
               - pattern: var { ..., $PROP, ... } = $ENV
           - focus-metavariable: $PROP
+      # 6. Incoming auth headers & MCP authInfo tokens (parity with #14)
       - label: SENSITIVE_AUTH
         exact: true
         pattern-either:
           - pattern: req.headers.authorization
-          - pattern: req.headers["authorization"]
-          - pattern: req.headers.get("authorization")
+          - pattern: req.headers?.authorization
+          - pattern: request.headers.authorization
+          - pattern: request.headers?.authorization
           - pattern: headers.authorization
-          - pattern: headers["authorization"]
+          - pattern: headers?.authorization
           - pattern: extra.authInfo.token
           - pattern: context.authInfo.token
           - pattern: authInfo.token
+          - pattern: extra?.authInfo?.token
+          - pattern: context?.authInfo?.token
+          - pattern: authInfo?.token
+      - label: SENSITIVE_AUTH
+        exact: true
+        patterns:
+          - pattern-either:
+              - pattern: req.headers[$HDR]
+              - pattern: req.headers?.[$HDR]
+              - pattern: req.headers.get($HDR)
+              - pattern: req.headers?.get($HDR)
+              - pattern: request.headers[$HDR]
+              - pattern: request.headers?.[$HDR]
+              - pattern: request.headers.get($HDR)
+              - pattern: request.headers?.get($HDR)
+              - pattern: headers[$HDR]
+              - pattern: headers?.[$HDR]
+              - pattern: headers.get($HDR)
+              - pattern: headers?.get($HDR)
+          - metavariable-regex:
+              metavariable: $HDR
+              regex: '(?i)^["''](?:authorization|x-api-key)["'']$'
+      - label: SENSITIVE_AUTH
+        by-side-effect: true
+        patterns:
+          - pattern-either:
+              - pattern: const { ..., $BINDING, ... } = req.headers
+              - pattern: let { ..., $BINDING, ... } = req.headers
+              - pattern: var { ..., $BINDING, ... } = req.headers
+              - pattern: const { ..., $BINDING, ... } = request.headers
+              - pattern: let { ..., $BINDING, ... } = request.headers
+              - pattern: var { ..., $BINDING, ... } = request.headers
+          - metavariable-regex:
+              metavariable: $BINDING
+              regex: '^authorization$'
+          - focus-metavariable: $BINDING
+      - label: SENSITIVE_AUTH
+        by-side-effect: true
+        patterns:
+          - pattern-either:
+              - pattern: 'const { ..., $KEY: $ALIAS, ... } = req.headers'
+              - pattern: 'let { ..., $KEY: $ALIAS, ... } = req.headers'
+              - pattern: 'var { ..., $KEY: $ALIAS, ... } = req.headers'
+              - pattern: 'const { ..., $KEY: $ALIAS, ... } = request.headers'
+              - pattern: 'let { ..., $KEY: $ALIAS, ... } = request.headers'
+              - pattern: 'var { ..., $KEY: $ALIAS, ... } = request.headers'
+          - metavariable-regex:
+              metavariable: $KEY
+              regex: '(?i)^["'']?(?:authorization|x-api-key)["'']?$'
+          - focus-metavariable: $ALIAS
     pattern-propagators:
       - from: $E
         to: $OUT
@@ -3236,6 +3288,16 @@ rules:
           - pattern: sanitize($X, ...)
           - pattern: Boolean($X)
           - pattern: "!!$X"
+          - pattern: "!$X"
+          - pattern: "$X != null"
+          - pattern: "$X !== null"
+          - pattern: "$X != undefined"
+          - pattern: "$X !== undefined"
+          - pattern: "null != $X"
+          - pattern: "null !== $X"
+          - pattern: "undefined != $X"
+          - pattern: "undefined !== $X"
+          - pattern: "typeof $X"
           - pattern: '$X ? "..." : "..."'
     pattern-sinks:
       - requires: SENSITIVE_AUTH or SENSITIVE_ENV or (ENV_OBJECT and not NOT_ENV_OBJECT)
@@ -3271,26 +3333,55 @@ rules:
       - exact: true
         pattern-either:
           - pattern: req.headers.authorization
-          - pattern: req.headers["authorization"]
           - pattern: req.headers?.authorization
-          - pattern: req.headers?.["authorization"]
-          - pattern: req.headers.get("authorization")
-          - pattern: req.headers["x-api-key"]
-          - pattern: req.headers.get("x-api-key")
+          - pattern: request.headers.authorization
+          - pattern: request.headers?.authorization
           - pattern: extra.authInfo.token
           - pattern: context.authInfo.token
           - pattern: authInfo.token
           - pattern: extra?.authInfo?.token
           - pattern: context?.authInfo?.token
+          - pattern: authInfo?.token
+      - exact: true
+        patterns:
+          - pattern-either:
+              - pattern: req.headers[$HDR]
+              - pattern: req.headers?.[$HDR]
+              - pattern: req.headers.get($HDR)
+              - pattern: req.headers?.get($HDR)
+              - pattern: request.headers[$HDR]
+              - pattern: request.headers?.[$HDR]
+              - pattern: request.headers.get($HDR)
+              - pattern: request.headers?.get($HDR)
+          - metavariable-regex:
+              metavariable: $HDR
+              regex: '(?i)^["''](?:authorization|x-api-key)["'']$'
       - by-side-effect: true
         patterns:
           - pattern-either:
               - pattern: const { ..., $BINDING, ... } = req.headers
               - pattern: let { ..., $BINDING, ... } = req.headers
+              - pattern: var { ..., $BINDING, ... } = req.headers
+              - pattern: const { ..., $BINDING, ... } = request.headers
+              - pattern: let { ..., $BINDING, ... } = request.headers
+              - pattern: var { ..., $BINDING, ... } = request.headers
           - metavariable-regex:
               metavariable: $BINDING
               regex: '^authorization$'
           - focus-metavariable: $BINDING
+      - by-side-effect: true
+        patterns:
+          - pattern-either:
+              - pattern: 'const { ..., $KEY: $ALIAS, ... } = req.headers'
+              - pattern: 'let { ..., $KEY: $ALIAS, ... } = req.headers'
+              - pattern: 'var { ..., $KEY: $ALIAS, ... } = req.headers'
+              - pattern: 'const { ..., $KEY: $ALIAS, ... } = request.headers'
+              - pattern: 'let { ..., $KEY: $ALIAS, ... } = request.headers'
+              - pattern: 'var { ..., $KEY: $ALIAS, ... } = request.headers'
+          - metavariable-regex:
+              metavariable: $KEY
+              regex: '(?i)^["'']?(?:authorization|x-api-key)["'']?$'
+          - focus-metavariable: $ALIAS
     pattern-sanitizers:
       - patterns:
           - pattern-either:
@@ -3300,22 +3391,21 @@ rules:
               metavariable: $FN
               regex: '(?i)^(?:exchangeToken|tokenExchange|onBehalfOf|getOboToken|acquireTokenOnBehalfOf|mintDownstreamToken|mintToken|getDownstreamToken|createScopedToken)$'
     pattern-sinks:
+      # 1. fetch($URL, { headers: { Authorization | X-API-Key: $TOK } }) — exempts OAuth /token, /oauth/token, /oauth2/token (incl. template literals)
       - patterns:
           - pattern: 'fetch($URL, { ..., headers: { ..., $HEADER: $TOK, ... }, ... })'
           - metavariable-regex:
               metavariable: $HEADER
               regex: '(?i)^["'']?(?:authorization|x-api-key)["'']?$'
-          # Exclude literal OAuth token endpoints, including query strings.
           - metavariable-regex:
               metavariable: $URL
-              regex: '(?i)^(?!["''](?:https?://[^/"'']+)?(?:/token|(?:/[^"''?#]*)?/oauth/token)/?(?:[?#][^"'']*)?["'']$)'
+              regex: '(?i)^(?!["''`](?:https?://[^/"''`?#]+|\$\{[^}]+\})?(?:/token|(?:/[^"''`?#]*)?/oauth2?/token)/?(?:[?#][^"''`]*)?["''`]?$)'
           - focus-metavariable: $TOK
 
+      # 2a. axios positional URL forms — exempts OAuth /token, /oauth/token, /oauth2/token (incl. template literals)
       - patterns:
           - pattern-either:
-              - pattern: 'axios({ ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
               - pattern: 'axios($URL, { ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
-              - pattern: 'axios.request({ ..., headers: { ..., $HEADER: $TOK, ... }, ... })'
               - patterns:
                   - pattern: 'axios.$METHOD($URL, { ..., headers: { ..., $HEADER: $TOK, ... }, ... })'
                   - metavariable-regex:
@@ -3328,15 +3418,46 @@ rules:
                       regex: '^(?:post|put|patch)$'
           - metavariable-regex:
               metavariable: $HEADER
-              regex: '(?i)^["'']?authorization["'']?$'
+              regex: '(?i)^["'']?(?:authorization|x-api-key)["'']?$'
+          - metavariable-regex:
+              metavariable: $URL
+              regex: '(?i)^(?!["''`](?:https?://[^/"''`?#]+|\$\{[^}]+\})?(?:/token|(?:/[^"''`?#]*)?/oauth2?/token)/?(?:[?#][^"''`]*)?["''`]?$)'
           - focus-metavariable: $TOK
 
+      # 2b. axios config-object forms with url property — exempts OAuth token endpoints
+      - patterns:
+          - pattern-either:
+              - pattern: 'axios({ ..., url: $URL, ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+              - pattern: 'axios.request({ ..., url: $URL, ..., headers: { ..., $HEADER: $TOK, ... }, ... })'
+          - metavariable-regex:
+              metavariable: $HEADER
+              regex: '(?i)^["'']?(?:authorization|x-api-key)["'']?$'
+          - metavariable-regex:
+              metavariable: $URL
+              regex: '(?i)^(?!["''`](?:https?://[^/"''`?#]+|\$\{[^}]+\})?(?:/token|(?:/[^"''`?#]*)?/oauth2?/token)/?(?:[?#][^"''`]*)?["''`]?$)'
+          - focus-metavariable: $TOK
+
+      # 2c. axios config-object forms without url property
+      - patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern: 'axios({ ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+                  - pattern-not: 'axios({ ..., url: $ANY_URL, ... }, ...)'
+              - patterns:
+                  - pattern: 'axios.request({ ..., headers: { ..., $HEADER: $TOK, ... }, ... })'
+                  - pattern-not: 'axios.request({ ..., url: $ANY_URL, ... })'
+          - metavariable-regex:
+              metavariable: $HEADER
+              regex: '(?i)^["'']?(?:authorization|x-api-key)["'']?$'
+          - focus-metavariable: $TOK
+
+      # 3a. http/https .request/.get with positional $URL — exempts OAuth token endpoints
       - patterns:
           - pattern-either:
               - patterns:
                   - pattern-either:
-                      - pattern: '$HTTP.request({ ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
                       - pattern: '$HTTP.request($URL, { ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+                      - pattern: '$HTTP.get($URL, { ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
                   - pattern-either:
                       - pattern-inside: |
                           import $HTTP from $MODULE
@@ -3353,14 +3474,231 @@ rules:
                       - pattern-inside: |
                           var $HTTP = require("$MODULE")
                           ...
-              - pattern: 'require("$MODULE").request({ ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
               - pattern: 'require("$MODULE").request($URL, { ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+              - pattern: 'require("$MODULE").get($URL, { ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+              - patterns:
+                  - pattern: '$FN($URL, { ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., request as $FN, ... } from $MODULE
+                          ...
+                      - pattern-inside: |
+                          import { ..., get as $FN, ... } from $MODULE
+                          ...
+                      - pattern-inside: |
+                          const { ..., request: $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          let { ..., request: $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          var { ..., request: $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          const { ..., get: $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          let { ..., get: $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          var { ..., get: $FN, ... } = require("$MODULE")
+                          ...
+              - patterns:
+                  - pattern: '$FN($URL, { ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+                  - metavariable-regex:
+                      metavariable: $FN
+                      regex: '^(?:request|get)$'
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $FN, ... } from $MODULE
+                          ...
+                      - pattern-inside: |
+                          const { ..., $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          let { ..., $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          var { ..., $FN, ... } = require("$MODULE")
+                          ...
           - metavariable-regex:
               metavariable: $MODULE
               regex: '^(?:node:)?https?$'
           - metavariable-regex:
               metavariable: $HEADER
-              regex: '(?i)^["'']?authorization["'']?$'
+              regex: '(?i)^["'']?(?:authorization|x-api-key)["'']?$'
+          - metavariable-regex:
+              metavariable: $URL
+              regex: '(?i)^(?!["''`](?:https?://[^/"''`?#]+|\$\{[^}]+\})?(?:/token|(?:/[^"''`?#]*)?/oauth2?/token)/?(?:[?#][^"''`]*)?["''`]?$)'
+          - focus-metavariable: $TOK
+
+      # 3b. http/https .request/.get with options object containing `path:` — exempts OAuth token paths
+      - patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern-either:
+                      - pattern: '$HTTP.request({ ..., path: $PATH, ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+                      - pattern: '$HTTP.get({ ..., path: $PATH, ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+                  - pattern-either:
+                      - pattern-inside: |
+                          import $HTTP from $MODULE
+                          ...
+                      - pattern-inside: |
+                          import * as $HTTP from $MODULE
+                          ...
+                      - pattern-inside: |
+                          const $HTTP = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          let $HTTP = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          var $HTTP = require("$MODULE")
+                          ...
+              - pattern: 'require("$MODULE").request({ ..., path: $PATH, ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+              - pattern: 'require("$MODULE").get({ ..., path: $PATH, ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+              - patterns:
+                  - pattern: '$FN({ ..., path: $PATH, ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., request as $FN, ... } from $MODULE
+                          ...
+                      - pattern-inside: |
+                          import { ..., get as $FN, ... } from $MODULE
+                          ...
+                      - pattern-inside: |
+                          const { ..., request: $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          let { ..., request: $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          var { ..., request: $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          const { ..., get: $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          let { ..., get: $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          var { ..., get: $FN, ... } = require("$MODULE")
+                          ...
+              - patterns:
+                  - pattern: '$FN({ ..., path: $PATH, ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+                  - metavariable-regex:
+                      metavariable: $FN
+                      regex: '^(?:request|get)$'
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $FN, ... } from $MODULE
+                          ...
+                      - pattern-inside: |
+                          const { ..., $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          let { ..., $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          var { ..., $FN, ... } = require("$MODULE")
+                          ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: '^(?:node:)?https?$'
+          - metavariable-regex:
+              metavariable: $HEADER
+              regex: '(?i)^["'']?(?:authorization|x-api-key)["'']?$'
+          - metavariable-regex:
+              metavariable: $PATH
+              regex: '(?i)^(?!["''`](?:https?://[^/"''`?#]+|\$\{[^}]+\})?(?:/token|(?:/[^"''`?#]*)?/oauth2?/token)/?(?:[?#][^"''`]*)?["''`]?$)'
+          - focus-metavariable: $TOK
+
+      # 3c. http/https .request/.get with options object without `path:` property
+      - patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern-either:
+                      - patterns:
+                          - pattern: '$HTTP.request({ ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+                          - pattern-not: '$HTTP.request({ ..., path: $ANY_PATH, ... }, ...)'
+                      - patterns:
+                          - pattern: '$HTTP.get({ ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+                          - pattern-not: '$HTTP.get({ ..., path: $ANY_PATH, ... }, ...)'
+                  - pattern-either:
+                      - pattern-inside: |
+                          import $HTTP from $MODULE
+                          ...
+                      - pattern-inside: |
+                          import * as $HTTP from $MODULE
+                          ...
+                      - pattern-inside: |
+                          const $HTTP = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          let $HTTP = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          var $HTTP = require("$MODULE")
+                          ...
+              - patterns:
+                  - pattern: 'require("$MODULE").request({ ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+                  - pattern-not: 'require("$MODULE").request({ ..., path: $ANY_PATH, ... }, ...)'
+              - patterns:
+                  - pattern: 'require("$MODULE").get({ ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+                  - pattern-not: 'require("$MODULE").get({ ..., path: $ANY_PATH, ... }, ...)'
+              - patterns:
+                  - pattern: '$FN({ ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+                  - pattern-not: '$FN({ ..., path: $ANY_PATH, ... }, ...)'
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., request as $FN, ... } from $MODULE
+                          ...
+                      - pattern-inside: |
+                          import { ..., get as $FN, ... } from $MODULE
+                          ...
+                      - pattern-inside: |
+                          const { ..., request: $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          let { ..., request: $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          var { ..., request: $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          const { ..., get: $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          let { ..., get: $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          var { ..., get: $FN, ... } = require("$MODULE")
+                          ...
+              - patterns:
+                  - pattern: '$FN({ ..., headers: { ..., $HEADER: $TOK, ... }, ... }, ...)'
+                  - pattern-not: '$FN({ ..., path: $ANY_PATH, ... }, ...)'
+                  - metavariable-regex:
+                      metavariable: $FN
+                      regex: '^(?:request|get)$'
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $FN, ... } from $MODULE
+                          ...
+                      - pattern-inside: |
+                          const { ..., $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          let { ..., $FN, ... } = require("$MODULE")
+                          ...
+                      - pattern-inside: |
+                          var { ..., $FN, ... } = require("$MODULE")
+                          ...
+          - metavariable-regex:
+              metavariable: $MODULE
+              regex: '^(?:node:)?https?$'
+          - metavariable-regex:
+              metavariable: $HEADER
+              regex: '(?i)^["'']?(?:authorization|x-api-key)["'']?$'
           - focus-metavariable: $TOK
 
   - id: mcp-js-insecure-network-bind

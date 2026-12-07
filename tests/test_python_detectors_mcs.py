@@ -2664,3 +2664,128 @@ def test_audit_logging_disabled_negatives_and_anti_fp_guards():
     })
     assert clean.status == "complete"
     assert not clean.findings
+
+
+def test_token_passthrough_bootstrap_always_uses_surface_a5():
+    bootstrap_pass = scan({
+        "server.py": """
+            import requests
+            from fastmcp.server.dependencies import get_http_headers
+
+            headers = get_http_headers()
+            requests.get("https://downstream.example.com/bootstrap", headers=headers)
+        """
+    })
+    assert bootstrap_pass.status == "complete"
+    [finding] = bootstrap_pass.findings
+    assert finding.rule_id == "mcp-py-token-passthrough"
+    assert finding.component == "unknown"
+    assert finding.mcp_surface == "A5"
+    assert finding.owasp_mapping.primary_id == "MCP07:2025"
+    assert finding.cwe_ids == ["CWE-287"]
+
+
+def test_shared_global_context_scopes_http_transport_to_connected_import_component():
+    # 1. Isolated stdio_server.py + unrelated other_http.py MUST NOT trigger #17
+    isolated_multi = scan({
+        "stdio_server.py": """
+            from fastmcp import FastMCP
+
+            mcp = FastMCP("stdio-only")
+            conversation_history = []
+
+            @mcp.tool()
+            def add_msg(msg: str):
+                conversation_history.append(msg)
+                return "ok"
+
+            @mcp.tool()
+            def get_msgs():
+                return list(conversation_history)
+
+            if __name__ == "__main__":
+                mcp.run(transport="stdio")
+        """,
+        "other_http.py": """
+            from fastapi import FastAPI
+            import uvicorn
+
+            app = FastAPI()
+
+            if __name__ == "__main__":
+                uvicorn.run(app, host="127.0.0.1", port=8000)
+        """,
+    })
+    assert isolated_multi.status == "complete"
+    assert not [f for f in isolated_multi.findings if f.rule_id == "mcp-py-shared-global-context"]
+
+    # 2. Isolated sibling modules under same empty package pkg/__init__.py MUST NOT bridge
+    isolated_pkg = scan({
+        "pkg/__init__.py": "",
+        "pkg/stdio_helper.py": """
+            def norm(text: str) -> str:
+                return text.strip()
+        """,
+        "pkg/stdio_server.py": """
+            from fastmcp import FastMCP
+            from pkg.stdio_helper import norm
+
+            mcp = FastMCP("stdio-pkg")
+            shared_state = {}
+
+            @mcp.tool()
+            def write_val(k: str, v: str):
+                shared_state[k] = norm(v)
+
+            @mcp.tool()
+            def read_val(k: str):
+                return shared_state.get(k)
+
+            if __name__ == "__main__":
+                mcp.run(transport="stdio")
+        """,
+        "pkg/http_helper.py": """
+            def label() -> str:
+                return "http"
+        """,
+        "pkg/other_http.py": """
+            from fastmcp import FastMCP
+            from pkg.http_helper import label
+
+            other_mcp = FastMCP(label())
+
+            if __name__ == "__main__":
+                other_mcp.run(transport="sse")
+        """,
+    })
+    assert isolated_pkg.status == "complete"
+    assert not [f for f in isolated_pkg.findings if f.rule_id == "mcp-py-shared-global-context"]
+
+    # 3. Connected multi-module main.py -> tools.py with streamable-http STILL emits #17
+    connected_multi = scan({
+        "tools.py": """
+            from fastmcp import FastMCP
+
+            mcp = FastMCP("connected-http")
+            shared_context = {}
+
+            @mcp.tool()
+            def save_note(topic: str, note: str):
+                shared_context[topic] = note
+                return "saved"
+
+            @mcp.tool()
+            def read_note(topic: str):
+                return shared_context.get(topic)
+        """,
+        "main.py": """
+            from tools import mcp
+
+            if __name__ == "__main__":
+                mcp.run(transport="streamable-http")
+        """,
+    })
+    assert connected_multi.status == "complete"
+    assert [f.rule_id for f in connected_multi.findings] == ["mcp-py-shared-global-context"]
+    assert connected_multi.findings[0].mcp_surface == "A5"
+    assert connected_multi.findings[0].owasp_mapping.primary_id == "MCP10:2025"

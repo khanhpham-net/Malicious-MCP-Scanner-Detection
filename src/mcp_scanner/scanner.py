@@ -7,11 +7,13 @@ server deadline (50s analysis cutoff inside a 60s hard cap).
 
 from __future__ import annotations
 
+import ast
 import math
 import posixpath
 import re
 import time
-from collections import Counter
+import warnings
+from collections import Counter, deque
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -292,41 +294,159 @@ def _attach_launcher_provenance(
     )
 
 
-def _find_runtime_imported_test_paths(inventory: SourceInventory) -> set[str]:
-    """Return test/spec paths statically imported via relative specifiers from non-test JS/TS files."""
-    files_by_rel = inventory.by_rel_path()
-    protected: set[str] = set()
+def _resolve_js_relative_imports(
+    rec_norm: str,
+    text: str,
+    files_by_norm: dict[str, SourceFileRecord],
+) -> list[str]:
+    """Resolve relative JS/TS import/require specifiers to matching inventory paths."""
     js_exts = (".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".jsx", ".tsx")
-    for record in inventory.js_ts_files():
+    base_dir = posixpath.dirname(rec_norm)
+    resolved: list[str] = []
+    seen: set[str] = set()
+    for match in _JS_RELATIVE_IMPORT_RE.finditer(text):
+        spec = match.group(1) or match.group(2)
+        if not spec:
+            continue
+        spec_clean = spec.split("?", 1)[0].split("#", 1)[0]
+        joined = posixpath.normpath(
+            posixpath.join(base_dir, spec_clean) if base_dir else spec_clean
+        )
+        if joined == ".." or joined.startswith("../"):
+            continue
+        candidates = [joined]
+        if "." not in posixpath.basename(joined):
+            candidates.extend(f"{joined}{ext}" for ext in js_exts)
+            candidates.extend(f"{joined}/index{ext}" for ext in js_exts)
+        elif joined.endswith((".js", ".mjs", ".cjs")):
+            stem = joined.rsplit(".", 1)[0]
+            candidates.extend([f"{stem}.ts", f"{stem}.mts", f"{stem}.cts", f"{stem}.tsx"])
+        for cand in candidates:
+            target_rec = files_by_norm.get(cand)
+            if target_rec is not None and target_rec.text is not None:
+                if cand not in seen:
+                    seen.add(cand)
+                    resolved.append(cand)
+                break
+    return resolved
+
+
+def _resolve_python_module_candidates(
+    mod_name: str,
+    files_by_norm: dict[str, SourceFileRecord],
+    *,
+    anchor: str | None = None,
+) -> list[str]:
+    """Resolve a dotted Python module name under repo/src roots or a relative anchor."""
+    parts = [part for part in mod_name.split(".") if part]
+    if not parts:
+        return []
+    roots = (anchor,) if anchor is not None else ("", "src")
+    matched: list[str] = []
+    for root in roots:
+        for end in range(1, len(parts) + 1):
+            sub_rel = "/".join(parts[:end])
+            joined = f"{root}/{sub_rel}" if root else sub_rel
+            candidates = (
+                (f"{joined}/__init__.py",)
+                if end < len(parts)
+                else (f"{joined}.py", f"{joined}/__init__.py")
+            )
+            for cand in candidates:
+                rec = files_by_norm.get(cand)
+                if rec is not None and rec.text is not None:
+                    matched.append(cand)
+                    if end == len(parts):
+                        break
+    return matched
+
+
+def _resolve_python_imports(
+    rec_norm: str,
+    text: str,
+    files_by_norm: dict[str, SourceFileRecord],
+) -> list[str]:
+    """Resolve static Python ast.Import and ast.ImportFrom statements to inventory paths."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(text, filename=rec_norm)
+    except (SyntaxError, ValueError, RecursionError):
+        return []
+
+    base_dir = posixpath.dirname(rec_norm)
+    dir_parts = [part for part in base_dir.split("/") if part]
+    resolved: list[str] = []
+    seen: set[str] = set()
+
+    def _add(cands: list[str]) -> None:
+        for cand in cands:
+            if cand not in seen:
+                seen.add(cand)
+                resolved.append(cand)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                _add(_resolve_python_module_candidates(alias.name, files_by_norm))
+        elif isinstance(node, ast.ImportFrom):
+            anchor: str | None = None
+            if node.level:
+                up = node.level - 1
+                if up > len(dir_parts):
+                    continue
+                anchor = "/".join(dir_parts[: len(dir_parts) - up])
+                if anchor:
+                    init_path = f"{anchor}/__init__.py"
+                    init_rec = files_by_norm.get(init_path)
+                    if init_rec is not None and init_rec.text is not None:
+                        _add([init_path])
+            if node.module:
+                _add(_resolve_python_module_candidates(node.module, files_by_norm, anchor=anchor))
+            for alias in node.names:
+                if alias.name == "*":
+                    continue
+                sub_mod = f"{node.module}.{alias.name}" if node.module else alias.name
+                _add(_resolve_python_module_candidates(sub_mod, files_by_norm, anchor=anchor))
+    return resolved
+
+
+def _find_runtime_imported_test_paths(inventory: SourceInventory) -> set[str]:
+    """Return test/spec paths statically imported from non-test JS/TS or Python files."""
+    files_by_norm = {record.rel_path.replace("\\", "/"): record for record in inventory.files}
+    protected: set[str] = set()
+    visited: set[str] = set()
+    queue: deque[SourceFileRecord] = deque()
+
+    for record in (*inventory.js_ts_files(), *inventory.python_files()):
         if record.text is None:
             continue
         rec_norm = record.rel_path.replace("\\", "/")
         if _TEST_OR_SPEC_PATH_RE.search(rec_norm):
             continue
-        base_dir = posixpath.dirname(rec_norm)
-        for match in _JS_RELATIVE_IMPORT_RE.finditer(record.text):
-            spec = match.group(1) or match.group(2)
-            if not spec:
+        if rec_norm not in visited:
+            visited.add(rec_norm)
+            queue.append(record)
+
+    while queue:
+        record = queue.popleft()
+        if record.text is None:
+            continue
+        rec_norm = record.rel_path.replace("\\", "/")
+        if record.language == "python":
+            neighbors = _resolve_python_imports(rec_norm, record.text, files_by_norm)
+        else:
+            neighbors = _resolve_js_relative_imports(rec_norm, record.text, files_by_norm)
+        for cand in neighbors:
+            target_rec = files_by_norm.get(cand)
+            if target_rec is None or target_rec.text is None:
                 continue
-            spec_clean = spec.split("?", 1)[0].split("#", 1)[0]
-            joined = posixpath.normpath(
-                posixpath.join(base_dir, spec_clean) if base_dir else spec_clean
-            )
-            if joined == ".." or joined.startswith("../"):
-                continue
-            candidates = [joined]
-            if "." not in posixpath.basename(joined):
-                candidates.extend(f"{joined}{ext}" for ext in js_exts)
-                candidates.extend(f"{joined}/index{ext}" for ext in js_exts)
-            elif joined.endswith((".js", ".mjs", ".cjs")):
-                stem = joined.rsplit(".", 1)[0]
-                candidates.extend([f"{stem}.ts", f"{stem}.mts", f"{stem}.cts", f"{stem}.tsx"])
-            for cand in candidates:
-                target_rec = files_by_rel.get(cand)
-                if target_rec is not None and target_rec.text is not None:
-                    if _TEST_OR_SPEC_PATH_RE.search(cand.replace("\\", "/")):
-                        protected.add(cand)
-                    break
+            if _TEST_OR_SPEC_PATH_RE.search(cand):
+                protected.add(cand)
+            if cand not in visited:
+                visited.add(cand)
+                queue.append(target_rec)
+
     return protected
 
 

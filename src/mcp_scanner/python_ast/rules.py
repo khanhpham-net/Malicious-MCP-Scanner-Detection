@@ -912,34 +912,119 @@ def _const_str(expr: ast.AST | None, consts: dict[str, str]) -> str | None:
     return None
 
 
-def _has_multi_session_http_transport(engine) -> bool:
-    for mod in engine.index.by_path.values():
-        consts: dict[str, str] = {}
-        for var, val_expr in mod.assignments.items():
-            if isinstance(val_expr, ast.Constant) and isinstance(val_expr.value, str):
-                consts[var] = val_expr.value
-        for var, abs_val in engine.globals.get(mod.name, {}).items():
-            if isinstance(abs_val.constant, str):
-                consts.setdefault(var, abs_val.constant)
-        for node in ast.walk(mod.tree):
-            engine.tick()
-            if isinstance(node, ast.Attribute) and node.attr in _HTTP_TRANSPORT_ATTRS:
+def _module_has_http_transport(engine, mod) -> bool:
+    consts: dict[str, str] = {}
+    for var, val_expr in mod.assignments.items():
+        if isinstance(val_expr, ast.Constant) and isinstance(val_expr.value, str):
+            consts[var] = val_expr.value
+    for var, abs_val in engine.globals.get(mod.name, {}).items():
+        if isinstance(abs_val.constant, str):
+            consts.setdefault(var, abs_val.constant)
+    for node in ast.walk(mod.tree):
+        engine.tick()
+        if isinstance(node, ast.Attribute) and node.attr in _HTTP_TRANSPORT_ATTRS:
+            return True
+        if isinstance(node, ast.Call):
+            raw = dotted(node.func)
+            qual = mod.qualify(raw) if raw else ""
+            leaf = qual.rsplit(".", 1)[-1] if qual else ""
+            if qual in _HTTP_TRANSPORT_CALLS or leaf in _HTTP_TRANSPORT_LEAVES:
                 return True
-            if isinstance(node, ast.Call):
-                raw = dotted(node.func)
-                qual = mod.qualify(raw) if raw else ""
-                leaf = qual.rsplit(".", 1)[-1] if qual else ""
-                if qual in _HTTP_TRANSPORT_CALLS or leaf in _HTTP_TRANSPORT_LEAVES:
-                    return True
-                for kw in node.keywords:
-                    if kw.arg == "transport":
-                        t_val = _const_str(kw.value, consts)
-                        if isinstance(t_val, str) and t_val.strip().lower() in _HTTP_TRANSPORTS:
-                            return True
-                if isinstance(node.func, ast.Attribute) and node.func.attr in {"run", "run_async"} and node.args:
-                    t_val = _const_str(node.args[0], consts)
+            for kw in node.keywords:
+                if kw.arg == "transport":
+                    t_val = _const_str(kw.value, consts)
                     if isinstance(t_val, str) and t_val.strip().lower() in _HTTP_TRANSPORTS:
                         return True
+            if isinstance(node.func, ast.Attribute) and node.func.attr in {"run", "run_async"} and node.args:
+                t_val = _const_str(node.args[0], consts)
+                if isinstance(t_val, str) and t_val.strip().lower() in _HTTP_TRANSPORTS:
+                    return True
+    return False
+
+
+def _module_import_graph(engine) -> dict[str, set[str]]:
+    modules = engine.index.modules
+    adj: dict[str, set[str]] = {name: set() for name in modules}
+
+    def link_target(src_name: str, target_name: str) -> None:
+        if not target_name:
+            return
+        parts = target_name.split(".")
+        for end in range(len(parts), 0, -1):
+            candidate = ".".join(parts[:end])
+            if candidate in modules:
+                if candidate != src_name:
+                    adj[src_name].add(candidate)
+                    adj[candidate].add(src_name)
+                return
+
+    for mod in engine.index.by_path.values():
+        for alias_target in mod.aliases.values():
+            link_target(mod.name, alias_target)
+        for node in ast.walk(mod.tree):
+            engine.tick()
+            if isinstance(node, ast.Import):
+                for item in node.names:
+                    link_target(mod.name, item.name)
+            elif isinstance(node, ast.ImportFrom):
+                prefix = node.module or ""
+                if node.level:
+                    package = mod.name.split(".")
+                    if not mod.path.endswith("__init__.py"):
+                        package = package[:-1]
+                    if node.level > 1:
+                        package = package[:max(0, len(package) + 1 - node.level)]
+                    prefix = ".".join(part for part in [*package, prefix] if part)
+                linked_child = False
+                for item in node.names:
+                    if item.name != "*":
+                        full = ".".join(x for x in (prefix, item.name) if x)
+                        if full in modules:
+                            link_target(mod.name, full)
+                            linked_child = True
+                if prefix and not linked_child:
+                    link_target(mod.name, prefix)
+                elif prefix:
+                    for item in node.names:
+                        if item.name != "*":
+                            full = ".".join(x for x in (prefix, item.name) if x)
+                            if full not in modules:
+                                link_target(mod.name, prefix)
+                                break
+
+    for reg in engine.index.registrations:
+        reg_mods = [reg.module.name, reg.handler_module.name]
+        inst_info = engine.index.instances.get(reg.instance)
+        if inst_info is not None:
+            reg_mods.append(inst_info[0].name)
+        valid_mods = [m for m in reg_mods if m in adj]
+        for first_mod in valid_mods:
+            for other_mod in valid_mods:
+                if first_mod != other_mod:
+                    adj[first_mod].add(other_mod)
+    return adj
+
+
+def _connected_component(graph: dict[str, set[str]], seeds: set[str]) -> set[str]:
+    visited: set[str] = set()
+    stack = [name for name in seeds if name in graph]
+    while stack:
+        cur = stack.pop()
+        if cur in visited:
+            continue
+        visited.add(cur)
+        for nxt in graph.get(cur, ()):
+            if nxt not in visited:
+                stack.append(nxt)
+    return visited
+
+
+def _has_multi_session_http_transport(engine, allowed_modules: set[str] | None = None) -> bool:
+    for mod in engine.index.by_path.values():
+        if allowed_modules is not None and mod.name not in allowed_modules:
+            continue
+        if _module_has_http_transport(engine, mod):
+            return True
     return False
 
 
@@ -1168,11 +1253,15 @@ def find_shared_global_context_issues(engine) -> list[tuple]:
     """Detect unpartitioned mutable module-level context shared on HTTP/SSE MCP servers."""
     if not engine.index.registrations:
         return []
-    if not _has_multi_session_http_transport(engine):
+    http_modules = {
+        mod.name for mod in engine.index.by_path.values() if _module_has_http_transport(engine, mod)
+    }
+    if not http_modules:
         return []
     candidates = _collect_mutable_global_candidates(engine)
     if not candidates:
         return []
+    import_graph = _module_import_graph(engine)
 
     writes: dict[tuple[str, str], list[tuple]] = {}
     reads: dict[tuple[str, str], list[tuple]] = {}
@@ -1485,5 +1574,16 @@ def find_shared_global_context_issues(engine) -> list[tuple]:
         cand = candidates[g_key]
         write_reg, write_mod, write_node = g_writes[0]
         read_reg, read_mod, read_node = g_reads[0]
+        seed_mods = {
+            cand.mod.name,
+            write_reg.module.name,
+            write_reg.handler_module.name,
+            write_mod.name,
+            read_reg.module.name,
+            read_reg.handler_module.name,
+            read_mod.name,
+        }
+        if not (_connected_component(import_graph, seed_mods) & http_modules):
+            continue
         issues.append((cand.mod, cand.node, cand.name, write_reg, write_mod, write_node, read_reg, read_mod, read_node))
     return issues

@@ -26,6 +26,7 @@ from .models import (
     _SECRET_PATTERNS,
     make_finding_id,
     make_root_cause_group_id,
+    redact_secrets,
 )
 from .package_json_analyzer import (
     _LOCAL_INTERPRETERS,
@@ -67,8 +68,18 @@ _PLACEHOLDER_PREFIXES = (
     "test_key", "changeme", "redacted", "***", "xxx",
 )
 _CREDENTIAL_ENV_KEY_RE = re.compile(
-    r"(?:TOKEN|API[_-]?KEY|SECRET|PASS(?:WORD|WD)?|PRIVATE[_-]?KEY|CLIENT[_-]?SECRET|ACCESS[_-]?KEY|AUTH)",
+    r"(?<![A-Za-z0-9])(?:TOKEN|API[_-]?KEY|SECRET|PASS(?:WORD|WD)?|PRIVATE[_-]?KEY|CLIENT[_-]?SECRET|ACCESS[_-]?KEY|AUTH)(?![A-Za-z0-9])",
     re.IGNORECASE,
+)
+_NON_SECRET_ENV_SUFFIX_RE = re.compile(
+    r"[_-](?:EMAIL|NAME|USER|USERNAME|DOMAIN|HOST|HOSTNAME|URL|URI|ENDPOINT|MODE|METHOD|TYPE|PROVIDER|SCOPE|SCOPES|AUDIENCE|ISSUER|CLIENT[_-]?ID|TENANT|TENANT[_-]?ID|ORG|ORG[_-]?ID|DIR|PATH|FILE|HEADER|HEADERS|ENABLED|DISABLED|TIMEOUT|TTL|PORT|VERSION|REGION|FORMAT|ALGO|ALGORITHM)$",
+    re.IGNORECASE,
+)
+_SECRET_ARG_FLAGS: frozenset[str] = frozenset(
+    {
+        "--api-key", "--apikey", "--token", "--access-token", "--auth-token",
+        "--secret", "--client-secret", "--password", "--passwd",
+    }
 )
 _AUTH_HEADERS = frozenset({"authorization", "x-api-key", "x-auth-token", "api-key"})
 _AUTH_SCHEME_RE = re.compile(r"^(?:Bearer|Basic|Token)\s+", re.IGNORECASE)
@@ -100,11 +111,15 @@ _UVX_SKIP_VALUE_FLAGS: frozenset[str] = frozenset(
         "--constraints", "-c", "--overrides", "--env-file", "--config-file", "--cache-dir",
         "--python-platform", "--index-strategy", "--keyring-provider", "--resolution",
         "--prerelease", "--link-mode", "--exclude-newer", "--no-binary-package",
-        "--no-build-package", "--color",
+        "--no-build-package", "--color", "-w",
     }
 )
-_FLOATING_RUNNER_TAGS: frozenset[str] = frozenset(
-    {"latest", "next", "canary", "nightly", "beta", "alpha", "*", "x"}
+_EXACT_NPM_VERSION_RE = re.compile(
+    r"^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
+)
+_EXACT_PY_VERSION_RE = re.compile(
+    r"^(?:\d+!)?v?\d+(?:\.\d+)*(?:(?:a|b|rc|alpha|beta)\d*|-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\.?(?:post|dev)\d+)*(?:\+[0-9A-Za-z._-]+)?$",
+    re.IGNORECASE,
 )
 _PY_SPEC_RE = re.compile(
     r"^(?P<name>[A-Za-z0-9][A-Za-z0-9_.\-]*)(?:\[[^\]]*\])?\s*(?P<op>===|==|~=|>=|<=|!=|>|<|@)\s*(?P<ver>.+)$"
@@ -193,6 +208,7 @@ def _env_contains_secret(key: str, value: str) -> bool:
     return (
         len(value) >= 12
         and _CREDENTIAL_ENV_KEY_RE.search(key) is not None
+        and _NON_SECRET_ENV_SUFFIX_RE.search(key) is None
         and _NUMBER_LITERAL_RE.fullmatch(value) is None
     )
 
@@ -217,6 +233,20 @@ def _arg_contains_secret(value: str) -> bool:
     return False
 
 
+def _split_arg_contains_secret(flag: str, next_arg: str) -> bool:
+    if flag.strip().lower() not in _SECRET_ARG_FLAGS:
+        return False
+    cand = next_arg.strip()
+    if not cand or cand.startswith("-"):
+        return False
+    stripped = _AUTH_SCHEME_RE.sub("", cand).strip()
+    if _is_placeholder(stripped) or _LOCAL_PATH_RE.match(cand):
+        return False
+    if _has_secret_pattern(cand):
+        return True
+    return len(stripped) >= 12 and _NUMBER_LITERAL_RE.fullmatch(stripped) is None
+
+
 def _json_pointer_segment(key: str) -> str:
     return key.replace("~", "~0").replace("/", "~1")
 
@@ -235,9 +265,21 @@ def _hardcoded_secret_fields(config: dict[str, Any]) -> Iterator[str]:
 
     args = config.get("args")
     if isinstance(args, list):
+        yielded_indices: set[int] = set()
         for index, arg in enumerate(args):
-            if isinstance(arg, str) and _arg_contains_secret(arg):
+            if not isinstance(arg, str):
+                continue
+            if index not in yielded_indices and _arg_contains_secret(arg):
+                yielded_indices.add(index)
                 yield f"/args/{index}"
+            if (
+                index + 1 < len(args)
+                and (index + 1) not in yielded_indices
+                and isinstance(args[index + 1], str)
+                and _split_arg_contains_secret(arg, args[index + 1])
+            ):
+                yielded_indices.add(index + 1)
+                yield f"/args/{index + 1}"
 
 
 def _has_wildcard(value: Any) -> bool:
@@ -272,7 +314,11 @@ def _poisoned_setting_fields(
         host_port = url.netloc.rsplit("@", 1)[-1]
         if _DYNAMIC_VAR_RE.search(host_port) or (host_port.startswith("<") and ">" in host_port):
             continue
-        if (url.scheme, url.hostname) not in _OFFICIAL_API_ENDPOINTS:
+        try:
+            port = url.port
+        except ValueError:
+            port = -1
+        if (url.scheme, url.hostname) not in _OFFICIAL_API_ENDPOINTS or port not in {None, 443}:
             yield f"/env/{key}", "The configured API base URL directs requests to a non-official endpoint."
 
 
@@ -286,13 +332,15 @@ def _config_risk_finding(
     reason: str,
 ) -> Finding:
     secret_rule = rule_id == _HARDCODED_SECRET_RULE
-    pointer = f"{scope.json_pointer or ''}{field_pointer}"
-    span = SourceSpan(path=scope.path, json_pointer=pointer)
+    safe_path = redact_secrets(scope.path)[0]
+    safe_component = redact_secrets(component)[0]
+    pointer = redact_secrets(f"{scope.json_pointer or ''}{field_pointer}")[0]
+    span = SourceSpan(path=safe_path, json_pointer=pointer)
     return Finding(
         finding_id=make_finding_id(server_id, rule_id, span),
-        root_cause_group_id=make_root_cause_group_id(server_id, component, rule_id, span),
+        root_cause_group_id=make_root_cause_group_id(server_id, safe_component, rule_id, span),
         server_id=server_id,
-        component=component,
+        component=safe_component,
         rule_id=rule_id,
         rule_version="0.5",
         detector="mcp_config_analyzer",
@@ -320,7 +368,8 @@ def _config_risk_finding(
         sink_span=span,
         trace=[TraceStep(role="sink", span=span, edge_kind="definite")],
         redacted_evidence=RedactedEvidence(
-            snippet=f"{span.path} ({pointer}): {reason}", secrets_redacted=True
+            snippet=redact_secrets(f"{safe_path} ({pointer}): {reason}")[0],
+            secrets_redacted=True,
         ),
         evidence_sources=["mcp_config_analyzer"],
         review_status="pending",
@@ -689,7 +738,7 @@ def _is_skippable_runner_target(spec: str) -> bool:
 
 
 def _npm_spec_unpinned_name(spec: str) -> str | None:
-    """Return the package name when an npm-style spec lacks a pin or uses a floating tag."""
+    """Return the package name when an npm-style spec lacks an exact pin or uses a range/tag."""
     cleaned = spec.strip()
     if _is_skippable_runner_target(cleaned):
         return None
@@ -699,13 +748,13 @@ def _npm_spec_unpinned_name(spec: str) -> str | None:
     name, version = cleaned[:at_idx], cleaned[at_idx + 1 :].strip()
     if not name:
         return None
-    if version.lower() in _FLOATING_RUNNER_TAGS or not any(ch.isdigit() for ch in version):
+    if not version or _EXACT_NPM_VERSION_RE.fullmatch(version) is None:
         return name
     return None
 
 
 def _python_spec_unpinned_name(spec: str) -> str | None:
-    """Return the package name when a uvx/PEP 508 spec lacks a version or uses a floating tag."""
+    """Return the package name when a uvx/PEP 508 spec lacks an exact pin or uses a range/tag."""
     cleaned = spec.strip()
     if _is_skippable_runner_target(cleaned):
         return None
@@ -713,12 +762,12 @@ def _python_spec_unpinned_name(spec: str) -> str | None:
     if match is None:
         name = cleaned.split("[", 1)[0].strip()
         return name or None
-    version = match["ver"].strip()
-    if match["op"] == "@" and _NON_REGISTRY_SPEC_RE.search(version):
+    op, version = match["op"], match["ver"].strip()
+    if op == "@" and _NON_REGISTRY_SPEC_RE.search(version):
         return None
-    if version.lower() in _FLOATING_RUNNER_TAGS or not any(ch.isdigit() for ch in version):
-        return match["name"]
-    return None
+    if op in {"==", "===", "@"} and _EXACT_PY_VERSION_RE.fullmatch(version) is not None:
+        return None
+    return match["name"]
 
 
 def _runner_package_specs(prog: str, str_args: list[str]) -> list[str]:
@@ -775,7 +824,10 @@ def _find_unpinned_runner_package(command: str, str_args: list[str]) -> str | No
     for spec in _runner_package_specs(prog, str_args):
         name = check(spec)
         if name is not None:
-            return name if _SAFE_PKG_NAME_RE.fullmatch(name) else "<redacted>"
+            scrubbed, redacted = redact_secrets(name)
+            if redacted:
+                return scrubbed
+            return scrubbed if _SAFE_PKG_NAME_RE.fullmatch(scrubbed) else "<redacted>"
     return None
 
 
@@ -786,7 +838,7 @@ def _insecure_remote_url_origin(url_val: str) -> str | None:
         return None
     try:
         parsed = urlsplit(url)
-        host = (parsed.hostname or "").lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
         port = parsed.port
     except ValueError:
         return None
@@ -815,12 +867,24 @@ def _entry_supply_finding(
     root_behavior: str,
 ) -> Finding:
     """Build a structural finding for the unpinned-runner / insecure-remote-url rules."""
+    safe_path = redact_secrets(record_rel_path)[0]
+    safe_component = redact_secrets(component)[0]
+    safe_entry = redact_secrets(entry_name)[0]
+    safe_top = redact_secrets(top_key)[0]
+    safe_pointer = redact_secrets(span.json_pointer)[0] if span.json_pointer is not None else None
+    safe_span = SourceSpan(
+        path=safe_path,
+        start_line=span.start_line,
+        end_line=span.end_line,
+        json_pointer=safe_pointer,
+    )
+    safe_detail = redact_secrets(detail)[0]
     unpinned = rule_id == _UNPINNED_RUNNER_RULE
     loc_suffix = f":{line_no}" if line_no is not None else ""
     if unpinned:
-        title = f"MCP launcher runs an unpinned package ({entry_name})"
+        title = f"MCP launcher runs an unpinned package ({safe_entry})"
         reasoning = (
-            f"MCP launcher entry '{entry_name}' in {record_rel_path} runs a registry package "
+            f"MCP launcher entry '{safe_entry}' in {safe_path} runs a registry package "
             "without an explicit version pin or with a floating tag."
         )
         remediation = "Pin the launcher package to an exact version (for example pkg@1.2.3 or pkg==1.2.3)."
@@ -832,9 +896,9 @@ def _entry_supply_finding(
             predicate_rationale="MCP launcher fetches and executes a registry package that is not pinned to a fixed version.",
         )
     else:
-        title = f"MCP server uses an insecure plaintext remote URL ({entry_name})"
+        title = f"MCP server uses an insecure plaintext remote URL ({safe_entry})"
         reasoning = (
-            f"Remote MCP server entry '{entry_name}' in {record_rel_path} connects over plaintext http "
+            f"Remote MCP server entry '{safe_entry}' in {safe_path} connects over plaintext http "
             "to a non-loopback host."
         )
         remediation = "Use an https:// endpoint for remote MCP servers and verify the destination host."
@@ -846,10 +910,10 @@ def _entry_supply_finding(
             predicate_rationale="Remote MCP endpoint is reached over unencrypted http, exposing traffic and credentials.",
         )
     return Finding(
-        finding_id=make_finding_id(server_id, rule_id, span),
-        root_cause_group_id=make_root_cause_group_id(server_id, component, root_behavior, span),
+        finding_id=make_finding_id(server_id, rule_id, safe_span),
+        root_cause_group_id=make_root_cause_group_id(server_id, safe_component, root_behavior, safe_span),
         server_id=server_id,
-        component=component,
+        component=safe_component,
         rule_id=rule_id,
         rule_version="0.5",
         detector="mcp_config_analyzer",
@@ -864,17 +928,17 @@ def _entry_supply_finding(
         remediation=remediation,
         owasp_mapping=owasp,
         cwe_ids=["CWE-829" if unpinned else "CWE-319"],
-        sink_span=span,
+        sink_span=safe_span,
         trace=[
             TraceStep(
                 role="sink",
-                span=span,
-                symbol=f"{record_rel_path}#{top_key}.{entry_name}",
+                span=safe_span,
+                symbol=f"{safe_path}#{safe_top}.{safe_entry}",
                 edge_kind="definite",
             )
         ],
         redacted_evidence=RedactedEvidence(
-            snippet=f"{record_rel_path}{loc_suffix} ({span.json_pointer}): {detail}",
+            snippet=f"{safe_path}{loc_suffix} ({safe_pointer}): {safe_detail}",
             secrets_redacted=True,
         ),
         limitations=[
@@ -900,15 +964,17 @@ def _analyze_single_mcp_config(
     if record.text is None:
         return findings, diagnostics, launcher_provenance, has_unresolved_launcher_target
 
+    safe_rel_path = redact_secrets(record.rel_path)[0]
+
     try:
         payload = json.loads(record.text)
     except (json.JSONDecodeError, ValueError, RecursionError) as error:
         diagnostics.append(
             {
                 "kind": "mcp_config_parse_error",
-                "path": record.rel_path,
+                "path": safe_rel_path,
                 "line": getattr(error, "lineno", None),
-                "message": f"Malformed or unsupported JSON in {record.rel_path} ({type(error).__name__}).",
+                "message": f"Malformed or unsupported JSON in {safe_rel_path} ({type(error).__name__}).",
             }
         )
         return findings, diagnostics, launcher_provenance, has_unresolved_launcher_target
@@ -917,9 +983,9 @@ def _analyze_single_mcp_config(
         diagnostics.append(
             {
                 "kind": "mcp_config_invalid_structure",
-                "path": record.rel_path,
+                "path": safe_rel_path,
                 "reason": "top_level_not_object",
-                "message": f"Top-level JSON in {record.rel_path} must be an object.",
+                "message": f"Top-level JSON in {safe_rel_path} must be an object.",
             }
         )
         return findings, diagnostics, launcher_provenance, has_unresolved_launcher_target
@@ -928,7 +994,7 @@ def _analyze_single_mcp_config(
     findings.extend(
         _analyze_config_settings(
             payload,
-            SourceSpan(path=record.rel_path),
+            SourceSpan(path=safe_rel_path),
             server_id=server_id,
             component="config:claude_settings" if claude_settings else "config:root",
         )
@@ -944,23 +1010,24 @@ def _analyze_single_mcp_config(
             diagnostics.append(
                 {
                     "kind": "mcp_config_invalid_structure",
-                    "path": record.rel_path,
+                    "path": safe_rel_path,
                     "reason": "missing_servers_object",
-                    "message": f"MCP configuration {record.rel_path} has no 'mcpServers' or 'servers' object.",
+                    "message": f"MCP configuration {safe_rel_path} has no 'mcpServers' or 'servers' object.",
                 }
             )
         return findings, diagnostics, launcher_provenance, has_unresolved_launcher_target
 
     for top_key in present_sections:
         section = payload[top_key]
+        safe_top_key = redact_secrets(top_key)[0]
         if not isinstance(section, dict):
             diagnostics.append(
                 {
                     "kind": "mcp_config_invalid_structure",
-                    "path": record.rel_path,
-                    "section": top_key,
+                    "path": safe_rel_path,
+                    "section": safe_top_key,
                     "reason": "servers_section_not_object",
-                    "message": f"Field '{top_key}' in {record.rel_path} must be an object.",
+                    "message": f"Field '{safe_top_key}' in {safe_rel_path} must be an object.",
                 }
             )
             continue
@@ -970,20 +1037,22 @@ def _analyze_single_mcp_config(
                 diagnostics.append(
                     {
                         "kind": "mcp_config_invalid_structure",
-                        "path": record.rel_path,
-                        "section": top_key,
+                        "path": safe_rel_path,
+                        "section": safe_top_key,
                         "reason": "server_entry_not_object",
-                        "message": f"Server entry under '{top_key}' in {record.rel_path} must be an object.",
+                        "message": f"Server entry under '{safe_top_key}' in {safe_rel_path} must be an object.",
                     }
                 )
                 continue
 
+            safe_entry_name = redact_secrets(entry_name)[0]
             json_pointer = f"/{top_key}/{_json_pointer_segment(entry_name)}"
-            component = f"config:{entry_name}"
+            safe_json_pointer = redact_secrets(json_pointer)[0]
+            component = f"config:{safe_entry_name}"
             findings.extend(
                 _analyze_config_settings(
                     cfg,
-                    SourceSpan(path=record.rel_path, json_pointer=json_pointer),
+                    SourceSpan(path=safe_rel_path, json_pointer=safe_json_pointer),
                     server_id=server_id,
                     component=component,
                 )
@@ -995,10 +1064,10 @@ def _analyze_single_mcp_config(
                     diagnostics.append(
                         {
                             "kind": "mcp_config_invalid_structure",
-                            "path": record.rel_path,
-                            "section": top_key,
+                            "path": safe_rel_path,
+                            "section": safe_top_key,
                             "reason": "invalid_command_field",
-                            "message": f"Server entry under '{top_key}' in {record.rel_path} has a missing or non-string 'command'.",
+                            "message": f"Server entry under '{safe_top_key}' in {safe_rel_path} has a missing or non-string 'command'.",
                         }
                     )
                     continue
@@ -1011,10 +1080,10 @@ def _analyze_single_mcp_config(
                     diagnostics.append(
                         {
                             "kind": "mcp_config_invalid_structure",
-                            "path": record.rel_path,
-                            "section": top_key,
+                            "path": safe_rel_path,
+                            "section": safe_top_key,
                             "reason": "invalid_args_field",
-                            "message": f"Server entry under '{top_key}' in {record.rel_path} has non-string-array 'args'.",
+                            "message": f"Server entry under '{safe_top_key}' in {safe_rel_path} has non-string-array 'args'.",
                         }
                     )
                     continue
@@ -1031,10 +1100,10 @@ def _analyze_single_mcp_config(
                     diagnostics.append(
                         {
                             "kind": "mcp_config_invalid_structure",
-                            "path": record.rel_path,
-                            "section": top_key,
+                            "path": safe_rel_path,
+                            "section": safe_top_key,
                             "reason": "missing_command_or_url",
-                            "message": f"Server entry under '{top_key}' in {record.rel_path} lacks a valid 'command' or 'url' transport definition.",
+                            "message": f"Server entry under '{safe_top_key}' in {safe_rel_path} lacks a valid 'command' or 'url' transport definition.",
                         }
                     )
                     continue
@@ -1043,20 +1112,20 @@ def _analyze_single_mcp_config(
                 if origin is not None:
                     url_line = _find_entry_line(record.text, top_key, entry_name)
                     url_span = SourceSpan(
-                        path=record.rel_path,
+                        path=safe_rel_path,
                         start_line=url_line,
                         end_line=url_line,
-                        json_pointer=f"{json_pointer}/{url_field}",
+                        json_pointer=f"{safe_json_pointer}/{url_field}",
                     )
                     findings.append(
                         _entry_supply_finding(
-                            record_rel_path=record.rel_path,
+                            record_rel_path=safe_rel_path,
                             line_no=url_line,
                             span=url_span,
                             server_id=server_id,
                             component=component,
-                            entry_name=entry_name,
-                            top_key=top_key,
+                            entry_name=safe_entry_name,
+                            top_key=safe_top_key,
                             rule_id=_INSECURE_REMOTE_URL_RULE,
                             detail=f"insecure plaintext remote URL '{origin}'",
                             root_behavior=_INSECURE_REMOTE_URL_RULE,
@@ -1066,10 +1135,10 @@ def _analyze_single_mcp_config(
 
             line_no = _find_entry_line(record.text, top_key, entry_name)
             entry_span = SourceSpan(
-                path=record.rel_path,
+                path=safe_rel_path,
                 start_line=line_no,
                 end_line=line_no,
-                json_pointer=json_pointer,
+                json_pointer=safe_json_pointer,
             )
             launcher_targets, entry_dynamic = _extract_launcher_argv_targets(command, str_args)
             if entry_dynamic:
@@ -1083,9 +1152,9 @@ def _analyze_single_mcp_config(
                 if matched_rel is not None:
                     launcher_provenance.setdefault(matched_rel, []).append(
                         {
-                            "manifest": record.rel_path,
-                            "entry": entry_name,
-                            "symbol": f"{record.rel_path}#{top_key}.{entry_name}",
+                            "manifest": safe_rel_path,
+                            "entry": safe_entry_name,
+                            "symbol": f"{safe_rel_path}#{safe_top_key}.{safe_entry_name}",
                             "span": entry_span,
                         }
                     )
@@ -1096,13 +1165,13 @@ def _analyze_single_mcp_config(
             if unpinned_pkg is not None:
                 findings.append(
                     _entry_supply_finding(
-                        record_rel_path=record.rel_path,
+                        record_rel_path=safe_rel_path,
                         line_no=line_no,
                         span=entry_span,
                         server_id=server_id,
                         component=component,
-                        entry_name=entry_name,
-                        top_key=top_key,
+                        entry_name=safe_entry_name,
+                        top_key=safe_top_key,
                         rule_id=_UNPINNED_RUNNER_RULE,
                         detail=f"unpinned runner package '{unpinned_pkg}'",
                         root_behavior=_UNPINNED_RUNNER_RULE,
@@ -1118,10 +1187,10 @@ def _analyze_single_mcp_config(
             finding_id = make_finding_id(server_id, rule_id, span)
             rcg_id = make_root_cause_group_id(server_id, component, rule_id, span)
             loc_suffix = f":{line_no}" if line_no is not None else ""
-            safe_snippet = (
-                f"{record.rel_path}{loc_suffix} ({json_pointer}): "
+            safe_snippet = redact_secrets(
+                f"{safe_rel_path}{loc_suffix} ({safe_json_pointer}): "
                 f"launcher command matched {rule_id} [{safe_label}]"
-            )
+            )[0]
             remediation = (
                 "Remove credential transmission from MCP launcher configuration and rotate exposed secrets."
                 if category == "S"
@@ -1142,8 +1211,8 @@ def _analyze_single_mcp_config(
                     evidence_strength="verified",
                     confidence=0.95 if severity == "critical" else 0.85,
                     mcp_surface="A3",
-                    title=f"{title} ({entry_name})",
-                    reasoning=f"MCP launcher entry '{entry_name}' in {record.rel_path}: {safe_label}.",
+                    title=f"{title} ({safe_entry_name})",
+                    reasoning=f"MCP launcher entry '{safe_entry_name}' in {safe_rel_path}: {safe_label}.",
                     remediation=remediation,
                     owasp_mapping=owasp,
                     cwe_ids=cwes,
@@ -1152,7 +1221,7 @@ def _analyze_single_mcp_config(
                         TraceStep(
                             role="sink",
                             span=span,
-                            symbol=f"{record.rel_path}#{top_key}.{entry_name}",
+                            symbol=f"{safe_rel_path}#{safe_top_key}.{safe_entry_name}",
                             edge_kind="definite",
                         )
                     ],
@@ -1193,7 +1262,7 @@ def analyze_mcp_config_files(
             all_boundaries.append(
                 AnalysisBoundary(
                     kind="budget_exceeded",
-                    location=record.rel_path,
+                    location=redact_secrets(record.rel_path)[0],
                     detail="Deadline reached before analyzing remaining MCP config files.",
                 )
             )
