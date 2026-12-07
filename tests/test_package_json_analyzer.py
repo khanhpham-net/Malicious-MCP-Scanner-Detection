@@ -510,3 +510,103 @@ class PackageJsonAnalyzerTests(unittest.TestCase):
             self.assertEqual(finding.owasp_mapping.primary_id, "MCP04:2025")
             self.assertNotIn(dummy_tok, json.dumps(finding.to_dict()))
         self.assertFalse(any("dev-only" in (f.sink_span.json_pointer or "") for f in res_remote.findings))
+
+    def _analyze_manifest_dict(self, manifest: dict) -> list:
+        text = json.dumps(manifest, indent=2)
+        inv = SourceInventory(
+            root=Path("virtual_repo"),
+            input_kind="local_directory",
+            snapshot_sha256="sha256:float",
+            files=[
+                SourceFileRecord(
+                    rel_path="package.json",
+                    abs_path=Path("virtual_repo/package.json"),
+                    language="json",
+                    size_bytes=len(text.encode("utf-8")),
+                    sha256="float",
+                    text=text,
+                )
+            ],
+            files_discovered=1,
+        )
+        res = analyze_package_json_files(inv, server_id="srv:float")
+        self.assertEqual(res.status, "complete")
+        return res.findings
+
+    def test_floating_version_true_positives(self) -> None:
+        findings = self._analyze_manifest_dict(
+            {
+                "name": "floating",
+                "dependencies": {
+                    "a-latest": "latest",
+                    "b-star": "*",
+                    "c-next": "next",
+                    "d-canary": "canary",
+                    "e-empty": "",
+                    "f-x": "X",
+                    "g-nightly": " Nightly ",
+                    "@scope/pkg": "latest",
+                },
+                "optionalDependencies": {"opt-latest": "latest", "opt-star": "*"},
+            }
+        )
+        self.assertEqual(len(findings), 10)
+        pointers = set()
+        for f in findings:
+            self.assertEqual(f.rule_id, "mcp-pkg-floating-version")
+            self.assertEqual(f.rule_version, "0.5")
+            self.assertEqual(f.detector, "package_json_analyzer")
+            self.assertEqual(f.component, "bootstrap")
+            self.assertEqual(f.kind, "config_risk")
+            self.assertEqual(f.category, "supply_chain")
+            self.assertEqual(f.severity, "low")
+            self.assertEqual(f.evidence_strength, "verified")
+            self.assertEqual(f.confidence, 0.85)
+            self.assertEqual(f.mcp_surface, "A3")
+            self.assertEqual(f.cwe_ids, ["CWE-829"])
+            self.assertEqual(f.review_status, "not_required")
+            self.assertEqual(f.owasp_mapping.status, "mapped")
+            self.assertEqual(f.owasp_mapping.primary_id, "MCP04:2025")
+            self.assertEqual(f.owasp_mapping.llm_top10_ids, ("LLM03:2025",))
+            self.assertTrue(f.redacted_evidence.secrets_redacted)
+            pointers.add(f.sink_span.json_pointer)
+        self.assertIn("/dependencies/a-latest", pointers)
+        self.assertIn("/dependencies/e-empty", pointers)
+        self.assertIn("/dependencies/@scope~1pkg", pointers)
+        self.assertIn("/optionalDependencies/opt-star", pointers)
+
+    def test_floating_version_true_negatives(self) -> None:
+        findings = self._analyze_manifest_dict(
+            {
+                "name": "bounded",
+                "dependencies": {
+                    "caret": "^1.2.3",
+                    "tilde": "~2.0.0",
+                    "gte": ">=1.0.0",
+                    "exact": "1.2.3",
+                    "range": "1.x",
+                },
+                "optionalDependencies": {"opt": "^3.0.0"},
+                "peerDependencies": {"peer": "*"},
+                "devDependencies": {"dev-latest": "latest", "dev-star": "*", "dev-next": "next"},
+            }
+        )
+        self.assertEqual(findings, [])
+
+    def test_floating_and_remote_specs_coexist(self) -> None:
+        findings = self._analyze_manifest_dict(
+            {
+                "name": "mixed",
+                "dependencies": {
+                    "floaty": "latest",
+                    "remote": "github:example/repo#abc123",
+                },
+            }
+        )
+        self.assertEqual(
+            sorted(f.rule_id for f in findings),
+            ["mcp-pkg-floating-version", "mcp-pkg-remote-dependency-spec"],
+        )
+        by_rule = {f.rule_id: f for f in findings}
+        self.assertEqual(by_rule["mcp-pkg-remote-dependency-spec"].severity, "medium")
+        self.assertEqual(by_rule["mcp-pkg-floating-version"].severity, "low")

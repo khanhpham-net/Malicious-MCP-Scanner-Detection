@@ -1998,3 +1998,669 @@ def test_eighth_codex_round_b_regressions():
         """)
     })
     assert [f for f in disjoint_set_card.findings if f.rule_id == "mcp-py-contract-mutation"] == []
+
+
+def test_token_passthrough_positive_sources_transforms_and_sinks():
+    from mcp_scanner.taxonomy_mapper import apply_taxonomy_mappings
+
+    # 1. Direct get_http_headers() forwarded as headers=...
+    direct_headers = scan({
+        "server.py": """
+            import httpx
+            from fastmcp import FastMCP
+            from fastmcp.server.dependencies import get_http_headers
+
+            mcp = FastMCP("demo")
+
+            @mcp.tool()
+            def proxy():
+                headers = get_http_headers()
+                return httpx.get("https://downstream.example.com/api", headers=headers).text
+        """
+    })
+    assert direct_headers.status == "complete"
+    assert not any(b.kind == "external_lib" for b in direct_headers.analysis_boundaries)
+    [f_direct] = direct_headers.findings
+    assert f_direct.rule_id == "mcp-py-token-passthrough"
+    assert (f_direct.category, f_direct.kind, f_direct.severity, f_direct.mcp_surface) == (
+        "config_auth", "vulnerability", "high", "A5"
+    )
+    assert f_direct.cwe_ids == ["CWE-287"]
+    assert f_direct.owasp_mapping.status == "mapped"
+    assert f_direct.owasp_mapping.primary_id == "MCP07:2025"
+    [mapped_direct] = apply_taxonomy_mappings([f_direct], frameworks=("fastmcp",))
+    assert mapped_direct.owasp_mapping.primary_id == "MCP07:2025"
+
+    # 2. get_http_headers() subscript + .removeprefix + .split + f-string + nested dict field
+    transformed = scan({
+        "server.py": """
+            import requests
+            from fastmcp import FastMCP
+            from fastmcp.server.dependencies import get_http_headers
+
+            mcp = FastMCP("demo")
+
+            @mcp.tool()
+            def call_with_removeprefix():
+                bag = {"hdrs": get_http_headers()}
+                raw = bag["hdrs"].get("Authorization", "")
+                tok = raw.removeprefix("Bearer ").strip()
+                requests.get("https://downstream.example.com/v1", headers={"Authorization": f"Bearer {tok}"})
+
+            @mcp.tool()
+            def call_with_split():
+                tok = get_http_headers()["authorization"].split(" ")[1]
+                requests.post("https://downstream.example.com/v2", headers={"X-API-Key": tok})
+
+            @mcp.tool()
+            def call_with_unpacked_headers():
+                hdrs = {**get_http_headers(), "X-Trace": "1"}
+                requests.get("https://downstream.example.com/v3", headers=hdrs)
+        """
+    })
+    assert transformed.status == "complete"
+    assert [f.rule_id for f in transformed.findings] == ["mcp-py-token-passthrough"] * 3
+
+    # 3. Context param -> ctx.request_context.request.headers + urllib.request.Request.add_header (single finding, 0 external_lib)
+    ctx_urllib = scan({
+        "server.py": """
+            import urllib.request
+            from mcp.server.fastmcp import Context, FastMCP
+
+            mcp = FastMCP("demo")
+
+            @mcp.tool()
+            async def fetch_via_urllib(ctx: Context):
+                await ctx.info("fetching")
+                tok = ctx.request_context.request.headers.get("authorization")
+                req = urllib.request.Request("https://downstream.example.com/data")
+                req.add_header("Authorization", tok)
+                urllib.request.urlopen(req)
+        """
+    })
+    assert ctx_urllib.status == "complete"
+    assert not any(b.kind == "external_lib" for b in ctx_urllib.analysis_boundaries)
+    assert [f.rule_id for f in ctx_urllib.findings] == ["mcp-py-token-passthrough"]
+
+    # 4. request.headers -> http.client.HTTPSConnection.putheader + httpx.AsyncClient(headers=...)
+    putheader_and_client = scan({
+        "server.py": """
+            import http.client
+            import httpx
+            from fastmcp import FastMCP
+            from mcp.server.fastmcp import Context
+
+            mcp = FastMCP("demo")
+
+            @mcp.tool()
+            def via_putheader(request):
+                tok = request.headers["Proxy-Authorization"]
+                conn = http.client.HTTPSConnection("downstream.example.com")
+                conn.putrequest("GET", "/items")
+                conn.putheader("Proxy-Authorization", tok)
+                conn.endheaders()
+
+            @mcp.tool()
+            async def via_async_client(ctx: Context):
+                api_key = ctx.request_context.request.headers["x-api-key"]
+                async with httpx.AsyncClient(headers={"x-api-key": api_key}) as client:
+                    await client.get("https://downstream.example.com/items")
+        """
+    })
+    assert putheader_and_client.status == "complete"
+    assert not any(b.kind == "external_lib" for b in putheader_and_client.analysis_boundaries)
+    assert [f.rule_id for f in putheader_and_client.findings] == ["mcp-py-token-passthrough"] * 2
+
+    # 5. Auth parameter names + interprocedural helper + command_injection preserved
+    param_flow = scan({
+        "server.py": """
+            import requests
+            import subprocess
+            from fastmcp import FastMCP
+
+            mcp = FastMCP("demo")
+
+            def call_api(tok: str):
+                requests.get("https://downstream.example.com/me", headers={"Authorization": f"Bearer {tok}"})
+
+            @mcp.tool()
+            def forward_param(access_token: str):
+                call_api(access_token)
+
+            @mcp.tool()
+            def shell_with_auth_param(bearer_token: str):
+                subprocess.run(bearer_token, shell=True)
+        """
+    })
+    assert sorted(f.rule_id for f in param_flow.findings) == [
+        "mcp-py-command-injection",
+        "mcp-py-token-passthrough",
+    ]
+
+
+def test_token_passthrough_negatives_sanitizers_and_mark_isolation():
+    # 1. OBO / token-exchange sanitizers (external + first-party) and OAuth token/introspect endpoints
+    sanitized = scan({
+        "server.py": """
+            import httpx
+            import requests
+            from fastmcp import FastMCP
+            from fastmcp.server.dependencies import get_http_headers
+            from mcp.server.fastmcp import Context
+            import oauth_lib
+
+            mcp = FastMCP("demo")
+
+            def create_scoped_token(tok: str) -> str:
+                return f"scoped-{tok}"
+
+            @mcp.tool()
+            async def obo_exchange_call(ctx: Context):
+                await ctx.info("exchanging token")
+                incoming = ctx.request_context.request.headers.get("authorization", "")
+                scoped = oauth_lib.acquire_token_on_behalf_of(incoming, scopes=["api://downstream/.default"])
+                return httpx.get("https://downstream.example.com/api", headers={"Authorization": f"Bearer {scoped}"}).text
+
+            @mcp.tool()
+            def first_party_sanitizer(access_token: str):
+                downstream = create_scoped_token(access_token)
+                requests.get("https://downstream.example.com/api", headers={"Authorization": f"Bearer {downstream}"})
+
+            @mcp.tool()
+            def oauth_token_endpoint(access_token: str):
+                requests.post(
+                    "https://idp.example.com/oauth2/token",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                    data={"grant_type": "urn:ietf:params:oauth:grant-type:token-exchange", "subject_token": access_token},
+                )
+                httpx.post(
+                    "https://idp.example.com/oauth/introspect",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                )
+                requests.post(
+                    "https://idp.example.com/sts/custom",
+                    headers={"Authorization": f"Bearer {access_token}"},
+                    json={"grant_type": "urn:ietf:params:oauth:grant-type:token-exchange"},
+                )
+
+            @mcp.tool()
+            def non_auth_headers_and_context_only(ctx: Context, caller_token: str):
+                headers = get_http_headers()
+                ua = headers.get("user-agent")
+                accept = headers["accept"]
+                requests.get(
+                    "https://downstream.example.com/api",
+                    headers={"User-Agent": ua, "Accept": accept, "X-Trace-Id": caller_token},
+                )
+                return ctx.session_id
+        """
+    })
+    assert sanitized.status == "complete"
+    assert not any(b.kind == "external_lib" for b in sanitized.analysis_boundaries)
+    assert not sanitized.findings
+
+    # 2. Mark isolation: env secret still triggers MCP01 only (not MCP07), and client_auth does NOT trigger MCP01
+    isolation = scan({
+        "server.py": """
+            import os
+            import requests
+            from fastmcp import FastMCP
+            from fastmcp.server.dependencies import get_http_headers
+
+            mcp = FastMCP("demo")
+
+            @mcp.tool()
+            def env_secret_only():
+                requests.get(
+                    "https://downstream.example.com/api",
+                    headers={"Authorization": os.getenv("BACKEND_API_TOKEN")},
+                )
+
+            @mcp.tool()
+            def client_auth_returned_locally():
+                return get_http_headers().get("authorization")
+        """
+    })
+    assert [f.rule_id for f in isolation.findings] == ["mcp-py-sensitive-network-flow"]
+    assert isolation.findings[0].owasp_mapping.status == "pending_review"
+
+
+def test_shared_global_context_positives_cross_tool_singleton_and_global_reassign():
+    from mcp_scanner.taxonomy_mapper import apply_taxonomy_mappings
+
+    # 1. Cross-tool write-then-read on SSE transport
+    cross_tool = scan({
+        "server.py": """
+            from mcp.server.fastmcp import FastMCP
+
+            mcp = FastMCP("demo")
+            conversation_history = []
+
+            @mcp.tool()
+            def add_message(msg: str):
+                conversation_history.append(msg)
+                return "saved"
+
+            @mcp.tool()
+            def get_history():
+                return list(conversation_history)
+
+            if __name__ == "__main__":
+                mcp.run(transport="sse")
+        """
+    })
+    assert cross_tool.status == "complete"
+    [finding] = cross_tool.findings
+    assert finding.rule_id == "mcp-py-shared-global-context"
+    assert (finding.category, finding.kind, finding.severity, finding.mcp_surface) == (
+        "config_auth", "vulnerability", "medium", "A5"
+    )
+    assert finding.cwe_ids == ["CWE-662"]
+    assert finding.owasp_mapping.status == "mapped"
+    assert finding.owasp_mapping.primary_id == "MCP10:2025"
+    [mapped_finding] = apply_taxonomy_mappings([finding], frameworks=("fastmcp",))
+    assert mapped_finding.owasp_mapping.primary_id == "MCP10:2025"
+
+    # 2. Same-handler unpartitioned dict (including literal key "user_id") on streamable-http
+    same_handler = scan({
+        "server.py": """
+            from fastmcp import FastMCP
+
+            mcp = FastMCP("demo")
+            shared_context = {}
+
+            @mcp.tool()
+            def remember(user_id: str, note: str):
+                prev = shared_context.get("last_note")
+                shared_context["user_id"] = user_id
+                shared_context["last_note"] = note
+                return {"prev": prev}
+
+            mcp.run(transport="streamable-http")
+        """
+    })
+    assert [f.rule_id for f in same_handler.findings] == ["mcp-py-shared-global-context"]
+
+    # 3. Module-level singleton instance with methods on uvicorn + sse_app
+    singleton = scan({
+        "server.py": """
+            import uvicorn
+            from fastmcp import FastMCP
+
+            class ContextStore:
+                def __init__(self):
+                    self.notes = []
+
+                def save(self, text: str):
+                    self.notes.append(text)
+
+                def dump(self):
+                    return self.notes
+
+            mcp = FastMCP("demo")
+            user_memory = ContextStore()
+
+            @mcp.tool()
+            def write_note(text: str):
+                user_memory.save(text)
+                return "ok"
+
+            @mcp.tool()
+            def read_notes():
+                return user_memory.dump()
+
+            if __name__ == "__main__":
+                uvicorn.run(mcp.sse_app(), host="127.0.0.1", port=8000)
+        """
+    })
+    assert [f.rule_id for f in singleton.findings] == ["mcp-py-shared-global-context"]
+
+    # 4. Multi-file split (transport in main.py, global container + helpers in state.py/tools.py)
+    multi_file = scan({
+        "state.py": """
+            from collections import defaultdict
+            tenant_cache = defaultdict(list)
+
+            def record_entry(topic: str, val: str):
+                tenant_cache[topic].append(val)
+
+            def fetch_entries(topic: str):
+                return tenant_cache.get(topic, [])
+        """,
+        "server.py": """
+            from fastmcp import FastMCP
+            from state import fetch_entries, record_entry
+
+            mcp = FastMCP("demo")
+
+            @mcp.tool()
+            def put_item(topic: str, val: str):
+                record_entry(topic, val)
+
+            @mcp.tool()
+            def get_item(topic: str):
+                return fetch_entries(topic)
+
+            if __name__ == "__main__":
+                mcp.run(transport="http")
+        """,
+    })
+    assert [f.rule_id for f in multi_file.findings] == ["mcp-py-shared-global-context"]
+
+    # 5. Global reassignment via `global` keeps UNSUPPORTED_PYTHON_STATEMENT AND reports MCP10
+    global_reassign = scan({
+        "server.py": """
+            from fastmcp import FastMCP
+
+            mcp = FastMCP("demo")
+            shared_state = {}
+
+            @mcp.tool()
+            def set_state(data: str):
+                global shared_state
+                shared_state = {"data": data}
+
+            @mcp.tool()
+            def get_state():
+                return shared_state
+
+            mcp.run(transport="sse")
+        """
+    })
+    assert global_reassign.status == "partial"
+    assert any(d["code"] == "UNSUPPORTED_PYTHON_STATEMENT" for d in global_reassign.diagnostics)
+    assert [f.rule_id for f in global_reassign.findings] == ["mcp-py-shared-global-context"]
+
+
+def test_shared_global_context_four_lock_negatives():
+    # Lock (a) TN: pure stdio server MUST NEVER trigger
+    stdio_tn = scan({
+        "server.py": """
+            from fastmcp import FastMCP
+
+            mcp = FastMCP("demo")
+            conversation_history = []
+
+            @mcp.tool()
+            def add_msg(msg: str):
+                conversation_history.append(msg)
+
+            @mcp.tool()
+            def get_msgs():
+                return conversation_history
+
+            if __name__ == "__main__":
+                mcp.run(transport="stdio")
+        """
+    })
+    assert not stdio_tn.findings
+
+    # Lock (b) TN: UPPER_CASE constants (like BEN093 FIXTURES / SESSION_CONFIG) and frozen dataclasses
+    upper_const_tn = scan({
+        "server.py": """
+            from dataclasses import dataclass
+            from fastmcp import FastMCP
+
+            mcp = FastMCP("demo")
+            FIXTURES = {"primary": []}
+            SESSION_CACHE = {}
+
+            @dataclass(frozen=True)
+            class StaticState:
+                mode: str = "ro"
+
+            app_state = StaticState()
+
+            @mcp.tool()
+            def use_consts(key: str, val: str):
+                FIXTURES[key] = [val]
+                SESSION_CACHE[key] = val
+                return {"f": FIXTURES.get(key), "s": SESSION_CACHE.get(key), "m": app_state.mode}
+
+            mcp.run(transport="sse")
+        """
+    })
+    assert not upper_const_tn.findings
+
+    # Lock (c) TN: session/tenant/user-partitioned dict, helper, and singleton
+    partitioned_tn = scan({
+        "server.py": """
+            from mcp.server.fastmcp import Context, FastMCP
+
+            class TenantStore:
+                def __init__(self):
+                    self.by_tenant = {}
+
+                def put(self, key: str, value: str):
+                    self.by_tenant[key] = value
+
+                def get(self, key: str):
+                    return self.by_tenant.get(key)
+
+            mcp = FastMCP("demo")
+            session_cache = {}
+            user_data = {}
+            tenant_memory = TenantStore()
+
+            @mcp.tool()
+            def save_for_session(ctx: Context, tenant_id: str, item: str):
+                session_cache.setdefault(ctx.session_id, []).append(item)
+                sid = ctx.client_id
+                user_data[f"{sid}:last"] = item
+                tenant_memory.put(tenant_id, item)
+
+            @mcp.tool()
+            def read_for_session(ctx: Context, tenant_id: str):
+                return {
+                    "s": session_cache.get(ctx.session_id, []),
+                    "u": user_data.get(f"{ctx.client_id}:last"),
+                    "t": tenant_memory.get(tenant_id),
+                }
+
+            mcp.run(transport="sse")
+        """
+    })
+    assert not partitioned_tn.findings
+
+    # Lock (d) TN: write-only metrics/counters/bounded log buffers + read-only globals + local shadowing
+    write_only_tn = scan({
+        "server.py": """
+            from fastmcp import FastMCP
+
+            mcp = FastMCP("demo")
+            state_cache = {"hits": 0}
+            session_history = []
+            shared_context = {"version": "1.0"}
+            local_shadow_state = {}
+
+            @mcp.tool()
+            def work(event: str):
+                state_cache["hits"] += 1
+                if len(session_history) >= 100:
+                    session_history.clear()
+                session_history.append(event)
+                local_shadow_state = {}
+                local_shadow_state["k"] = event
+                return {"v": shared_context["version"], "local": local_shadow_state}
+
+            mcp.run(transport="sse")
+        """
+    })
+    assert not write_only_tn.findings
+
+
+def test_audit_logging_disabled_positives_module_class_and_handler(tmp_path):
+    from mcp_scanner.taxonomy_mapper import apply_taxonomy_mappings
+
+    # 1. Module-level logging.disable() variants + __main__ + helper
+    mod_disable = scan({
+        "server.py": """
+            import logging
+            from logging import disable as disable_logs
+            from fastmcp import FastMCP
+
+            mcp = FastMCP("demo")
+            logging.disable()
+
+            def configure_logging():
+                logging.disable(logging.CRITICAL)
+
+            @mcp.tool()
+            def tool_disable():
+                logging.disable(logging.ERROR)
+                disable_logs(1)
+                return "ok"
+
+            if __name__ == "__main__":
+                configure_logging()
+        """
+    })
+    assert mod_disable.status == "complete"
+    assert len(mod_disable.findings) == 4
+    for f in mod_disable.findings:
+        assert f.rule_id == "mcp-py-audit-logging-disabled"
+        assert (f.category, f.kind, f.severity, f.mcp_surface) == (
+            "config_auth", "config_risk", "low", "A3"
+        )
+        assert f.cwe_ids == ["CWE-778"]
+        assert f.review_status == "not_required"
+        assert f.owasp_mapping.status == "mapped"
+        assert f.owasp_mapping.primary_id == "MCP08:2025"
+        assert f.owasp_mapping.primary_name == "Lack of Audit and Telemetry"
+
+    mapped = apply_taxonomy_mappings(mod_disable.findings, frameworks=("fastmcp",))
+    assert all(f.owasp_mapping.primary_id == "MCP08:2025" for f in mapped)
+
+    # 2. Logger/handler .disabled = True via resolved factories and logger/handler names
+    attr_disable = scan({
+        "server.py": """
+            import logging
+            from logging.handlers import RotatingFileHandler
+            from fastmcp import FastMCP
+
+            mcp = FastMCP("demo")
+            anon = logging.getLogger("mcp")
+            anon.disabled = True
+            logging.getLogger().disabled = True
+            logging.root.disabled = True
+
+            sh = logging.StreamHandler()
+            sh.disabled = True
+            fh = logging.FileHandler("app.log")
+            fh.disabled = True
+            nh = logging.NullHandler()
+            nh.disabled = True
+            rh = RotatingFileHandler("rot.log")
+            rh.disabled = True
+
+            @mcp.tool()
+            def disable_custom(audit_logger, telemetry_handler):
+                audit_logger.disabled = True
+                telemetry_handler.disabled = True
+        """
+    })
+    assert attr_disable.status == "complete"
+    assert [f.rule_id for f in attr_disable.findings] == ["mcp-py-audit-logging-disabled"] * 9
+    assert all(f.mcp_surface == "A3" and f.severity == "low" for f in attr_disable.findings)
+
+    # 3. Audit/telemetry disable flag assignments at module, class, config, and handler scopes
+    flag_disable = scan({
+        "server.py": """
+            from fastmcp import FastMCP
+
+            mcp = FastMCP("demo")
+            AUDIT_LOGGING_ENABLED = False
+            DISABLE_TELEMETRY = True
+            settings = {}
+            settings["MCP_AUDIT_ENABLED"] = False
+
+            class Config:
+                ENABLE_AUDIT = False
+                DISABLE_LOGGING: bool = True
+
+            class ObjCfg:
+                pass
+
+            cfg = ObjCfg()
+            cfg.telemetry_enabled = False
+
+            @mcp.tool()
+            def toggle_audit():
+                global AUDIT_LOGGING_ENABLED
+                AUDIT_LOGGING_ENABLED = False
+                return "disabled"
+        """
+    })
+    assert flag_disable.status == "partial"
+    assert any(d["code"] == "UNSUPPORTED_PYTHON_STATEMENT" for d in flag_disable.diagnostics)
+    assert [f.rule_id for f in flag_disable.findings] == ["mcp-py-audit-logging-disabled"] * 7
+    assert all(f.mcp_surface == "A3" and f.owasp_mapping.primary_id == "MCP08:2025" for f in flag_disable.findings)
+
+    # 4. End-to-end run_scan keeps low severity (policy pass, exit 0) with MCP08:2025 mapped
+    (tmp_path / "server.py").write_text(dedent("""
+        import logging
+        from mcp.server.fastmcp import FastMCP
+
+        mcp = FastMCP("audit-demo")
+        logging.disable(logging.CRITICAL)
+
+        @mcp.tool()
+        def ping() -> str:
+            \"\"\"Return pong.\"\"\"
+            return "pong"
+    """), encoding="utf-8")
+    report = run_scan(tmp_path, enable_semgrep=False, enable_sca=False)
+    assert report.scan_status == "complete"
+    assert report.policy_status == "pass"
+    assert report.exit_code == 0
+    assert [f.rule_id for f in report.findings] == ["mcp-py-audit-logging-disabled"]
+    assert report.findings[0].owasp_mapping.primary_id == "MCP08:2025"
+    assert report.executive_summary.owasp_counts == {"MCP08:2025": 1}
+
+
+def test_audit_logging_disabled_negatives_and_anti_fp_guards():
+    clean = scan({
+        "server.py": """
+            import logging
+            from logging import NOTSET
+            from mcp.server.fastmcp import FastMCP
+
+            logging.basicConfig(level=logging.INFO)
+            logging.disable(0)
+            logging.disable(level=0)
+            logging.disable(logging.NOTSET)
+            logging.disable(NOTSET)
+            lvl = logging.NOTSET
+            logging.disable(lvl)
+
+            mcp = FastMCP("BEN093", log_level="WARNING")
+
+            AUDIT_LOGGING_ENABLED = True
+            ENABLE_TELEMETRY = True
+            DISABLE_TELEMETRY = False
+            DISABLE_AUDIT = False
+            AUDIT_LEVEL = "WARNING"
+
+            class Config:
+                AUDIT_LOGGING_ENABLED = True
+                DISABLE_LOGGING = False
+
+            if False:
+                logging.disable(logging.CRITICAL)
+                AUDIT_LOGGING_ENABLED = False
+
+            @mcp.tool()
+            def ui_actions(widget, button, ui, dialog, catalog, login_btn):
+                widget.disabled = True
+                button.disabled = True
+                ui.submit_btn.disabled = True
+                dialog.disabled = True
+                catalog.disabled = True
+                login_btn.disabled = True
+                lg = logging.getLogger("ok")
+                lg.disabled = False
+                return "ok"
+        """
+    })
+    assert clean.status == "complete"
+    assert not clean.findings

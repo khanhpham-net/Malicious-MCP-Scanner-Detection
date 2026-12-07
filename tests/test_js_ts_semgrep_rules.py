@@ -964,3 +964,550 @@ class RealJsTsSemgrepRuleTests(unittest.TestCase):
         }
         self.assertEqual(env_lines, {10, 12, 14, 16, 18, 23}, tp_res.findings)
         self.assertEqual(file_lines, {11, 13, 15, 19, 21}, tp_res.findings)
+
+    def test_py_sql_injection_true_positives_and_hard_negatives(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tp_py_sqli.py").write_text(
+                "\n".join(
+                    [
+                        "import sqlite3",
+                        "import sqlalchemy",
+                        "from sqlalchemy import text",
+                        "from mcp.server.fastmcp import FastMCP",
+                        "",
+                        'mcp = FastMCP("demo")',
+                        'conn = sqlite3.connect(":memory:")',
+                        "cur = conn.cursor()",
+                        "",
+                        "@mcp.tool()",
+                        "def tp_fstring_typed(user_id: str):",
+                        '    cur.execute(f"SELECT * FROM users WHERE id = {user_id}")',
+                        "",
+                        "@mcp.tool",
+                        "async def tp_bare_async(name):",
+                        "    q = f\"DELETE FROM users WHERE name = '{name}'\"",
+                        "    cur.execute(q)",
+                        "",
+                        '@mcp.tool(name="search")',
+                        'async def tp_concat_default(query: str = "a"):',
+                        "    sql = \"SELECT * FROM items WHERE title = '\" + query + \"'\"",
+                        "    cur.execute(sql)",
+                        "",
+                        "@mcp.tool()",
+                        "def tp_percent_format(uid: str):",
+                        "    cur.execute(\"SELECT * FROM users WHERE id = '%s'\" % uid)",
+                        "",
+                        "@mcp.tool()",
+                        "def tp_dot_format(uid: str):",
+                        "    cur.execute(\"SELECT * FROM users WHERE id = '{}'\".format(uid))",
+                        "",
+                        "@mcp.tool()",
+                        "def tp_var_percent(uid: str):",
+                        "    tmpl = \"UPDATE users SET active = 1 WHERE id = '%s'\"",
+                        "    cur.execute(tmpl % uid)",
+                        "",
+                        "@mcp.tool()",
+                        "def tp_var_format(uid: str):",
+                        "    tmpl = \"INSERT INTO audit (uid) VALUES ('{u}')\"",
+                        "    cur.execute(tmpl.format(u=uid))",
+                        "",
+                        "@mcp.tool()",
+                        "def tp_plus_assign(uid: str):",
+                        '    q = "SELECT * FROM users WHERE id = "',
+                        "    q += uid",
+                        "    cur.execute(q)",
+                        "",
+                        "@mcp.tool()",
+                        "def tp_sqlalchemy_text(tbl: str):",
+                        '    stmt = sqlalchemy.text(f"DROP TABLE {tbl}")',
+                        "    conn.execute(stmt)",
+                        "",
+                        "@mcp.tool()",
+                        "def tp_bare_text(col: str):",
+                        '    stmt = text("SELECT " + col + " FROM users")',
+                        "    conn.execute(stmt)",
+                        "",
+                        "@mcp.tool()",
+                        "def tp_executescript(tbl: str):",
+                        '    conn.executescript(f"CREATE TABLE {tbl} (id INT);")',
+                        "",
+                        "@mcp.tool()",
+                        "def tp_executemany(tbl: str, rows: list):",
+                        '    cur.executemany(f"INSERT INTO {tbl} VALUES (?)", rows)',
+                        "",
+                        "@mcp.call_tool()",
+                        "async def tp_call_tool(name: str, arguments: dict):",
+                        '    uid = arguments["user_id"]',
+                        '    cur.execute(f"SELECT * FROM users WHERE id = {uid}")',
+                        "",
+                        '@mcp.resource("users://{uid}")',
+                        "def tp_resource(uid: str):",
+                        '    cur.execute(f"SELECT * FROM users WHERE id = {uid}")',
+                        "",
+                        "@mcp.prompt()",
+                        "async def tp_prompt(topic: str):",
+                        "    cur.execute(f\"SELECT body FROM prompts WHERE topic = '{topic}'\")",
+                        "",
+                        "@mcp.tool()",
+                        "def tp_implicit_concat(uid: str):",
+                        "    q = (",
+                        '        "SELECT * FROM users "',
+                        "        f\"WHERE id = '{uid}'\"",
+                        "    )",
+                        "    cur.execute(q)",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            tp_res = self._scan_dir(root)
+
+        self.assertEqual(tp_res.status, "complete", tp_res.diagnostics)
+        sqli = [f for f in tp_res.findings if f.rule_id == "mcp-py-sql-injection"]
+        self.assertEqual(
+            {f.sink_span.start_line for f in sqli},
+            {12, 17, 22, 26, 30, 35, 40, 46, 50, 51, 55, 56, 60, 64, 69, 73, 77, 85},
+            sqli,
+        )
+        for f in sqli:
+            self.assertEqual(f.category, "C")
+            self.assertEqual(f.kind, "vulnerability")
+            self.assertEqual(f.severity, "high")
+            self.assertEqual(f.mcp_surface, "A5")
+            self.assertIn("CWE-89", f.cwe_ids)
+            self.assertEqual(f.owasp_mapping.primary_id, "MCP05:2025")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "hn_py_sqli.py").write_text(
+                "\n".join(
+                    [
+                        "import json",
+                        "import sqlite3",
+                        "import sqlalchemy",
+                        "from mcp.server.fastmcp import FastMCP",
+                        "",
+                        'mcp = FastMCP("demo")',
+                        'conn = sqlite3.connect(":memory:")',
+                        "cur = conn.cursor()",
+                        "",
+                        "@mcp.tool()",
+                        "def tn_param_qmark(uid: str):",
+                        '    cur.execute("SELECT * FROM users WHERE id = ?", (uid,))',
+                        "",
+                        "@mcp.tool()",
+                        "def tn_param_percent_s(uid: str):",
+                        '    cur.execute("SELECT * FROM users WHERE id = %s", [uid])',
+                        "",
+                        "@mcp.tool()",
+                        "def tn_param_named(uid: str):",
+                        '    cur.execute("SELECT * FROM users WHERE id = :id", {"id": uid})',
+                        "",
+                        "@mcp.tool()",
+                        "def tn_param_var(uid: str):",
+                        '    sql = "SELECT * FROM users WHERE id = ?"',
+                        "    cur.execute(sql, (uid,))",
+                        "",
+                        "@mcp.tool()",
+                        "def tn_param_sqlalchemy(uid: str):",
+                        '    stmt = sqlalchemy.text("SELECT * FROM users WHERE id = :id")',
+                        '    conn.execute(stmt, {"id": uid})',
+                        "",
+                        "@mcp.tool()",
+                        "def tn_param_dict_wrapper(uid: str):",
+                        '    req = {"sql": "SELECT * FROM users WHERE id = ?", "params": (uid,)}',
+                        '    cur.execute(req["sql"], req["params"])',
+                        "",
+                        "@mcp.tool()",
+                        "def tn_static_plus_assign():",
+                        '    q = "SELECT * FROM users"',
+                        '    q += " WHERE active = 1"',
+                        "    cur.execute(q)",
+                        "",
+                        "@mcp.tool()",
+                        "def tn_non_sql_execute(task_name: str):",
+                        '    payload = f"job:{task_name}"',
+                        "    executor.execute(payload)",
+                        "",
+                        "@mcp.tool()",
+                        "def tn_json_loads_execute(raw: str):",
+                        "    parsed = json.loads(raw)",
+                        "    runner.execute(parsed)",
+                        "",
+                        "def tn_non_mcp_function(uid: str):",
+                        '    cur.execute(f"SELECT * FROM users WHERE id = {uid}")',
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            hn_res = self._scan_dir(root)
+
+        self.assertEqual(hn_res.status, "complete", hn_res.diagnostics)
+        self.assertEqual(
+            [f for f in hn_res.findings if f.rule_id == "mcp-py-sql-injection"],
+            [],
+            f"Unexpected Python SQLi FP on parameterized/benign queries: {hn_res.findings}",
+        )
+
+    def test_js_sql_injection_true_positives_and_hard_negatives(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tp_js_sqli.ts").write_text(
+                "\n".join(
+                    [
+                        'import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";',
+                        'import { CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";',
+                        "",
+                        "declare const server: McpServer;",
+                        "declare const lowLevel: any;",
+                        "declare const db: any;",
+                        "declare const knex: any;",
+                        "declare const sqlite: any;",
+                        "",
+                        'server.tool("tp1", { id: {} }, async ({ id }) => {',
+                        "  await db.query(`SELECT * FROM users WHERE id = ${id}`);",
+                        "});",
+                        "",
+                        'server.tool("tp2", "desc", { id: {} }, async ({ id }: { id: string }, extra) => {',
+                        '  await db.execute("SELECT * FROM users WHERE id = " + id);',
+                        "});",
+                        "",
+                        'server.tool("tp3", { name: {} }, async (args) => {',
+                        "  await knex.raw(`DELETE FROM users WHERE name = '${args.name}'`);",
+                        "});",
+                        "",
+                        'server.tool("tp4", { tbl: {} }, ({ tbl }) => {',
+                        "  sqlite.exec(`DROP TABLE ${tbl}`);",
+                        "});",
+                        "",
+                        'server.registerTool("tp5", { inputSchema: {} }, async ({ q }) => {',
+                        "  sqlite.all(`SELECT * FROM items WHERE title = '${q}'`);",
+                        "});",
+                        "",
+                        'server.registerTool("tp6", { inputSchema: {} }, async (args: { id: string }) => {',
+                        '  sqlite.get("SELECT * FROM items WHERE id = " + args.id);',
+                        "});",
+                        "",
+                        'server.tool("tp7", { msg: {} }, async ({ msg }) => {',
+                        "  let sql = \"INSERT INTO logs (msg) VALUES ('\";",
+                        "  sql += msg + \"')\";",
+                        "  sqlite.run(sql);",
+                        "});",
+                        "",
+                        'server.tool("tp8", { user_id: {} }, async ({ user_id: uid = "1" }) => {',
+                        "  await db.query(`SELECT * FROM users WHERE id = ${uid}`);",
+                        "});",
+                        "",
+                        "lowLevel.setRequestHandler(CallToolRequestSchema, async (request: any) => {",
+                        "  const uid = request.params.arguments?.userId;",
+                        "  await db.query(`SELECT * FROM users WHERE id = ${uid}`);",
+                        "});",
+                        "",
+                        "lowLevel.setRequestHandler(CallToolRequestSchema, async ({ params }: any) => {",
+                        "  const { id } = params.arguments;",
+                        "  await db.execute(`UPDATE users SET active = 1 WHERE id = ${id}`);",
+                        "});",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            tp_res = self._scan_dir(root)
+
+        self.assertEqual(tp_res.status, "complete", tp_res.diagnostics)
+        sqli = [f for f in tp_res.findings if f.rule_id == "mcp-js-sql-injection"]
+        self.assertEqual(
+            {f.sink_span.start_line for f in sqli},
+            {11, 15, 19, 23, 27, 31, 37, 41, 46, 51},
+            sqli,
+        )
+        for f in sqli:
+            self.assertEqual(f.category, "C")
+            self.assertEqual(f.kind, "vulnerability")
+            self.assertEqual(f.severity, "high")
+            self.assertEqual(f.mcp_surface, "A5")
+            self.assertIn("CWE-89", f.cwe_ids)
+            self.assertEqual(f.owasp_mapping.primary_id, "MCP05:2025")
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "hn_js_sqli.ts").write_text(
+                "\n".join(
+                    [
+                        'import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";',
+                        'import axios from "axios";',
+                        "",
+                        "declare const server: McpServer;",
+                        "declare const db: any;",
+                        "declare const sqlite: any;",
+                        "declare const cache: { get: (k: string) => unknown };",
+                        "",
+                        'server.tool("tn_param_pg", { id: {} }, async ({ id }) => {',
+                        '  await db.query("SELECT * FROM users WHERE id = $1", [id]);',
+                        "});",
+                        "",
+                        'server.tool("tn_param_mysql", { id: {} }, async ({ id }) => {',
+                        '  await db.execute("SELECT * FROM users WHERE id = ?", [id]);',
+                        "});",
+                        "",
+                        'server.tool("tn_param_var", { id: {} }, async ({ id }) => {',
+                        '  const sql = "SELECT * FROM users WHERE id = ?";',
+                        "  sqlite.get(sql, [id]);",
+                        "});",
+                        "",
+                        'server.tool("tn_regexp_exec", { input: {} }, async ({ input }) => {',
+                        "  const re = /^([a-z]+)$/;",
+                        "  const re2 = new RegExp('^select\\\\s+(\\\\w+)$', 'i');",
+                        "  const m1 = re.exec(input);",
+                        "  const m2 = re2.exec(`SELECT ${input}`);",
+                        "  const m3 = /^select\\s+(\\w+)$/i.exec(`SELECT ${input}`);",
+                        "  return [m1, m2, m3];",
+                        "});",
+                        "",
+                        'server.tool("tn_non_db_get", { id: {} }, async ({ id }) => {',
+                        "  const m = new Map<string, string>();",
+                        "  m.get(`SELECT ${id}`);",
+                        "  cache.get(`with-${id}`);",
+                        "  cache.get(`user:update:${id}`);",
+                        "  return axios.get(`https://api.example.com/select/${id}`);",
+                        "});",
+                        "",
+                        'server.tool("tn_static_and_non_sql", { task: {} }, async ({ task }) => {',
+                        '  let q = "SELECT * FROM users";',
+                        '  q += " WHERE active = 1";',
+                        "  await db.query(q);",
+                        "  await db.execute(`job:${task}`);",
+                        "});",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            hn_res = self._scan_dir(root)
+
+        self.assertEqual(hn_res.status, "complete", hn_res.diagnostics)
+        self.assertEqual(
+            [f for f in hn_res.findings if f.rule_id == "mcp-js-sql-injection"],
+            [],
+            f"Unexpected JS SQLi FP on parameterized queries / RegExp.exec / non-DB calls: {hn_res.findings}",
+        )
+
+    def test_js_path_traversal_true_positives_and_hard_negatives(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tp_esm.ts").write_text(
+                "\n".join(
+                    [
+                        'import fs from "node:fs";',
+                        'import fsp from "node:fs/promises";',
+                        'import { readFile, writeFile, rm, unlink, readdir } from "node:fs/promises";',
+                        'import { createReadStream, createWriteStream, promises as fsPromises } from "node:fs";',
+                        'import path from "node:path";',
+                        'import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";',
+                        'import { CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";',
+                        "",
+                        "declare const server: McpServer;",
+                        "declare const lowLevel: any;",
+                        'const BASE_DIR = path.resolve("/srv/data");',
+                        "",
+                        'server.tool("tp1_direct", { filePath: {} }, async ({ filePath }) => {',
+                        '  return fs.readFileSync(filePath, "utf8");',
+                        "});",
+                        "",
+                        'server.tool("tp2_join_promises", { file: {} }, async ({ file }) => {',
+                        "  const p = path.join(BASE_DIR, file);",
+                        '  return await fs.promises.readFile(p, "utf8");',
+                        "});",
+                        "",
+                        'server.tool("tp3_resolve_unguarded", { file: {} }, async ({ file }) => {',
+                        "  const p = path.resolve(BASE_DIR, file);",
+                        "  fs.unlinkSync(p);",
+                        "});",
+                        "",
+                        'server.tool("tp4_write", { target: {}, content: {} }, async ({ target, content }) => {',
+                        "  fs.writeFileSync(path.join(BASE_DIR, target), content);",
+                        "});",
+                        "",
+                        'server.tool("tp5_ineffective_guard", { file: {} }, async ({ file }) => {',
+                        "  const full = path.resolve(BASE_DIR, file);",
+                        "  if (!full.startsWith(BASE_DIR)) {",
+                        '    console.warn("suspicious path");',
+                        "  }",
+                        '  return fs.readFileSync(full, "utf8");',
+                        "});",
+                        "",
+                        'server.tool("tp6_guard_wrong_var", { a: {}, b: {} }, async ({ a, b }) => {',
+                        "  const safe = path.resolve(BASE_DIR, a);",
+                        "  if (!safe.startsWith(BASE_DIR)) {",
+                        '    throw new Error("denied");',
+                        "  }",
+                        '  return fs.readFileSync(path.join(BASE_DIR, b), "utf8");',
+                        "});",
+                        "",
+                        'server.registerTool("tp7_named_and_promises", { inputSchema: {} }, async ({ p }: { p: string }) => {',
+                        "  const full = path.join(BASE_DIR, p);",
+                        '  await fsp.readFile(full, "utf8");',
+                        '  await readFile(full, "utf8");',
+                        '  await writeFile(full, "x");',
+                        "  await rm(full);",
+                        "  await unlink(full);",
+                        "  await readdir(full);",
+                        "  createReadStream(full);",
+                        "  createWriteStream(full);",
+                        '  await fsPromises.readFile(full, "utf8");',
+                        "  const aliasP = fs.promises;",
+                        '  await aliasP.readFile(full, "utf8");',
+                        "});",
+                        "",
+                        "lowLevel.setRequestHandler(CallToolRequestSchema, async (req: any) => {",
+                        "  const p = path.join(BASE_DIR, req.params.arguments.filename);",
+                        '  return fs.readFileSync(p, "utf8");',
+                        "});",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            (root / "tp_cjs.js").write_text(
+                "\n".join(
+                    [
+                        'const fsCjs = require("fs");',
+                        'const fspCjs = require("fs/promises");',
+                        'const fspNodeCjs = require("node:fs").promises;',
+                        'const { readFileSync } = require("node:fs");',
+                        'const path = require("path");',
+                        "",
+                        "function registerTools(server) {",
+                        '  const BASE = "/srv/data";',
+                        '  server.tool("cjs1", {}, async ({ file }) => fsCjs.readFileSync(path.join(BASE, file), "utf8"));',
+                        '  server.tool("cjs2", {}, async ({ file }) => await fspCjs.readFile(path.join(BASE, file), "utf8"));',
+                        '  server.tool("cjs3", {}, async ({ file }) => await fspNodeCjs.unlink(path.join(BASE, file)));',
+                        '  server.tool("cjs4", {}, async ({ file }) => readFileSync(path.join(BASE, file), "utf8"));',
+                        '  server.tool("cjs5", {}, async ({ file }) => require("node:fs").readFileSync(path.join(BASE, file), "utf8"));',
+                        "}",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            tp_res = self._scan_dir(root)
+
+        self.assertEqual(tp_res.status, "complete", tp_res.diagnostics)
+        pt = [f for f in tp_res.findings if f.rule_id == "mcp-js-path-traversal"]
+        esm_lines = {f.sink_span.start_line for f in pt if f.sink_span.path == "tp_esm.ts"}
+        cjs_lines = {f.sink_span.start_line for f in pt if f.sink_span.path == "tp_cjs.js"}
+        self.assertEqual(
+            esm_lines,
+            {14, 19, 24, 28, 36, 44, 49, 50, 51, 52, 53, 54, 55, 56, 57, 59, 64},
+            pt,
+        )
+        self.assertEqual(cjs_lines, {9, 10, 11, 12, 13}, pt)
+        for f in pt:
+            self.assertEqual(f.category, "C")
+            self.assertEqual(f.kind, "vulnerability")
+            self.assertEqual(f.severity, "high")
+            self.assertEqual(f.mcp_surface, "A5")
+            self.assertIn("CWE-22", f.cwe_ids)
+            self.assertEqual(f.owasp_mapping.primary_id, "MCP05:2025")
+            self.assertIn("MCP02:2025", f.owasp_mapping.secondary_ids)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "hn_path.ts").write_text(
+                "\n".join(
+                    [
+                        'import fs from "node:fs";',
+                        'import { readFileSync } from "node:fs";',
+                        'import path, { join, resolve, basename, relative } from "node:path";',
+                        'import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";',
+                        "",
+                        "declare const server: McpServer;",
+                        "declare const vfs: { readFile: (p: string) => string };",
+                        'const BASE_DIR = path.resolve("/srv/data");',
+                        "",
+                        'server.tool("tn_basename", { file: {} }, async ({ file }) => {',
+                        '  return fs.readFileSync(path.join(BASE_DIR, path.basename(file)), "utf8");',
+                        "});",
+                        "",
+                        'server.tool("tn_named_basename", { file: {} }, async ({ file }) => {',
+                        '  return readFileSync(join(BASE_DIR, basename(file)), "utf8");',
+                        "});",
+                        "",
+                        'server.tool("tn_startswith_throw", { file: {} }, async ({ file }) => {',
+                        "  const full = path.resolve(BASE_DIR, file);",
+                        "  if (!full.startsWith(BASE_DIR)) {",
+                        '    throw new Error("Path traversal blocked");',
+                        "  }",
+                        '  return fs.readFileSync(full, "utf8");',
+                        "});",
+                        "",
+                        'server.tool("tn_startswith_compound_return", { file: {} }, async ({ file }) => {',
+                        "  const full = path.resolve(BASE_DIR, file);",
+                        "  if (!full.startsWith(BASE_DIR + path.sep) && full !== BASE_DIR) {",
+                        "    return { isError: true };",
+                        "  }",
+                        '  return fs.readFileSync(full, "utf8");',
+                        "});",
+                        "",
+                        'server.tool("tn_startswith_positive", { file: {} }, async ({ file }) => {',
+                        "  const full = path.resolve(BASE_DIR, file);",
+                        "  if (full.startsWith(BASE_DIR)) {",
+                        '    return fs.readFileSync(full, "utf8");',
+                        "  }",
+                        '  throw new Error("denied");',
+                        "});",
+                        "",
+                        'server.tool("tn_inline_resolve_guard", { file: {} }, async ({ file }) => {',
+                        "  if (!path.resolve(BASE_DIR, file).startsWith(BASE_DIR)) {",
+                        '    throw new Error("denied");',
+                        "  }",
+                        '  return fs.readFileSync(path.resolve(BASE_DIR, file), "utf8");',
+                        "});",
+                        "",
+                        'server.tool("tn_typed_inline_resolve_guard", { file: {} }, async ({ file }: { file: string }) => {',
+                        "  if (!path.resolve(BASE_DIR, file).startsWith(BASE_DIR)) {",
+                        '    throw new Error("denied");',
+                        "  }",
+                        '  return fs.readFileSync(path.resolve(BASE_DIR, file), "utf8");',
+                        "});",
+                        "",
+                        'server.tool("tn_relative_var_guard", { file: {} }, async ({ file }) => {',
+                        "  const full = path.resolve(BASE_DIR, file);",
+                        "  const rel = path.relative(BASE_DIR, full);",
+                        '  if (rel.startsWith("..") || path.isAbsolute(rel)) {',
+                        '    throw new Error("denied");',
+                        "  }",
+                        '  return fs.readFileSync(full, "utf8");',
+                        "});",
+                        "",
+                        'server.tool("tn_relative_inline_guard", { file: {} }, async ({ file }) => {',
+                        "  const full = resolve(BASE_DIR, file);",
+                        '  if (relative(BASE_DIR, full).startsWith("..")) {',
+                        "    return { isError: true };",
+                        "  }",
+                        '  return fs.readFileSync(full, "utf8");',
+                        "});",
+                        "",
+                        'server.tool("tn_write_content_only", { content: {} }, async ({ content }) => {',
+                        '  fs.writeFileSync("/srv/data/fixed.log", content);',
+                        "});",
+                        "",
+                        'server.tool("tn_static_and_non_fs", { file: {} }, async ({ file }) => {',
+                        "  vfs.readFile(file);",
+                        '  return fs.readFileSync("/srv/data/config.json", "utf8");',
+                        "});",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            hn_res = self._scan_dir(root)
+
+        self.assertEqual(hn_res.status, "complete", hn_res.diagnostics)
+        self.assertEqual(
+            [f for f in hn_res.findings if f.rule_id == "mcp-js-path-traversal"],
+            [],
+            f"Unexpected JS path traversal FP on guarded/safe calls: {hn_res.findings}",
+        )

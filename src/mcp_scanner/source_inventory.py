@@ -295,7 +295,7 @@ class SourceInventory:
         return [
             record
             for record in self.files
-            if record.language == "json" and is_mcp_config_filename(Path(record.rel_path).name)
+            if record.language == "json" and is_mcp_config_path(record.rel_path)
         ]
 
     def dependency_files(self) -> list[SourceFileRecord]:
@@ -349,7 +349,7 @@ def _is_inside_root(candidate: Path, root_resolved: Path) -> bool:
     try:
         candidate.resolve(strict=False).relative_to(root_resolved)
         return True
-    except ValueError:
+    except (OSError, RuntimeError, ValueError):
         return False
 
 
@@ -385,6 +385,7 @@ def _is_minified(text: str, language: str) -> bool:
 
 
 _MCP_CONFIG_NUM_RE = re.compile(r"mcp\d*\.json")
+_CLAUDE_SETTINGS_PATH_RE = re.compile(r"(?:^|/)\.claude/settings(?:\.local)?\.json$", re.IGNORECASE)
 
 
 def is_mcp_config_filename(filename: str) -> bool:
@@ -397,12 +398,23 @@ def is_mcp_config_filename(filename: str) -> bool:
     return low.endswith((".mcp.json", "-mcp.json", "_mcp.json"))
 
 
+def is_claude_settings_path(rel_path: str) -> bool:
+    """Recognize project Claude settings by the parent directory and filename."""
+    return _CLAUDE_SETTINGS_PATH_RE.search(rel_path.replace("\\", "/")) is not None
+
+
+def is_mcp_config_path(rel_path: str) -> bool:
+    """Recognize MCP launcher configs and project Claude settings."""
+    norm = rel_path.replace("\\", "/")
+    return is_mcp_config_filename(Path(norm).name) or is_claude_settings_path(norm)
+
+
 def _priority_key(rel_path: str, language: str) -> tuple[int, int, str]:
     """Deterministic reachability-oriented ordering before applying max_files budget."""
     parts = rel_path.split("/")
     name = parts[-1].lower()
     depth = len(parts)
-    if name in ENTRYPOINT_NAMES or is_mcp_config_filename(name):
+    if name in ENTRYPOINT_NAMES or is_mcp_config_path(rel_path):
         tier = 0
     elif language in {"python", "javascript", "typescript"}:
         tier = 1
@@ -448,11 +460,17 @@ def collect_source_inventory(
 
     timed_out_walk = False
     if raw_target.is_file():
-        root_resolved = raw_target.parent.resolve()
+        target_parent = raw_target.parent.absolute()
+        rel_path = raw_target.name
+        parent_relative_path = f"{target_parent.name}/{rel_path}"
+        if is_claude_settings_path(parent_relative_path):
+            rel_path = parent_relative_path
+            target_parent = target_parent.parent
+        root_resolved = target_parent.resolve()
         resolved_kind = input_kind or (
             "config_file" if raw_target.suffix.lower() == ".json" else "local_directory"
         )
-        candidates: list[tuple[str, Path]] = [(raw_target.name, raw_target)]
+        candidates: list[tuple[str, Path]] = [(rel_path, raw_target)]
         skipped_files: list[SkippedFile] = []
         read_errors: list[ReadErrorRecord] = []
         files_discovered = 1
@@ -530,6 +548,32 @@ def collect_source_inventory(
                 if is_dir:
                     if entry.name in IGNORED_DIRS and entry.name not in included_build_dirs:
                         skipped_files.append(SkippedFile(path=rel_path, reason="ignored_directory"))
+                        if entry.name != ".vscode":
+                            continue
+                        vscode_mcp = entry_path / "mcp.json"
+                        if not os.path.lexists(vscode_mcp):
+                            continue
+                        config_rel_path = f"{rel_path}/mcp.json"
+                        if _is_link_or_junction(vscode_mcp):
+                            reason = (
+                                "symlink_not_followed"
+                                if _is_inside_root(vscode_mcp, root_resolved)
+                                else "symlink_escape"
+                            )
+                            skipped_files.append(SkippedFile(path=config_rel_path, reason=reason))
+                            continue
+                        try:
+                            if _is_inside_root(vscode_mcp, root_resolved) and vscode_mcp.is_file():
+                                candidates.append((config_rel_path, vscode_mcp))
+                                files_discovered += 1
+                        except OSError as error:
+                            read_errors.append(
+                                ReadErrorRecord(
+                                    path=config_rel_path,
+                                    error_code=_classify_os_error(error),
+                                    message=f"{type(error).__name__}: {error}",
+                                )
+                            )
                         continue
                     subdirs_to_visit.append(entry_path)
                 elif is_file:

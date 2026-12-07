@@ -8,7 +8,7 @@ import posixpath
 import re
 from dataclasses import dataclass, field, replace
 
-from ..models import (AnalysisBoundary, Finding, RedactedEvidence, TraceStep,
+from ..models import (AnalysisBoundary, Finding, OwaspMapping, RedactedEvidence, TraceStep,
                       make_finding_id, make_root_cause_group_id)
 from . import rules
 from .flow import (
@@ -67,6 +67,33 @@ RULES = {
                                  "A fixed shell command sends credential-bearing data to a network client", ["CWE-200"]),
     "dynamic_code_execution": ("mcp-py-dynamic-code-execution", "dynamic_code_execution",
                                "semantic_indicator", "high", "Transformed data or handler input reaches a dynamic code sink", ["CWE-94"]),
+    "token_passthrough": ("mcp-py-token-passthrough", "config_auth", "vulnerability", "high",
+                          "MCP server forwards client authentication token to a downstream service", ["CWE-287"]),
+    "audit_logging_disabled": ("mcp-py-audit-logging-disabled", "config_auth", "config_risk", "low",
+                               "Python MCP server disables logging or audit/telemetry controls", ["CWE-778"]),
+    "shared_global_context": ("mcp-py-shared-global-context", "config_auth", "vulnerability", "medium",
+                              "HTTP/SSE MCP server shares unpartitioned mutable global context across requests", ["CWE-662"]),
+}
+
+_DEFAULT_OWASP = {
+    "token_passthrough": OwaspMapping(
+        status="mapped",
+        primary_id="MCP07:2025",
+        primary_name="Insufficient Authentication & Authorization",
+        predicate_rationale="Client authentication token or HTTP auth headers reach an outbound downstream request without token exchange.",
+    ),
+    "audit_logging_disabled": OwaspMapping(
+        status="mapped",
+        primary_id="MCP08:2025",
+        primary_name="Lack of Audit and Telemetry",
+        predicate_rationale="Python MCP server explicitly disables logging, audit, or telemetry controls.",
+    ),
+    "shared_global_context": OwaspMapping(
+        status="mapped",
+        primary_id="MCP10:2025",
+        primary_name="Context Injection & Over-Sharing",
+        predicate_rationale="Multi-session HTTP/SSE MCP server mutates and reads unpartitioned module-level shared context across requests.",
+    ),
 }
 
 _RESOURCE_DESTRUCTION_APIS = {
@@ -85,6 +112,9 @@ REMEDIATION = {
     "resource_destruction": "Keep destructive operations outside resource reads and require separate user authorization.",
     "risky_fixed_execution": "Review the fixed command and replace the dangerous operation with an audited, restricted API.",
     "config_auth": "Move access-policy changes behind explicit authorization and audit the affected permissions.",
+    "token_passthrough": "Validate incoming tokens for this MCP server's audience and exchange them for scoped downstream credentials (such as OAuth On-Behalf-Of) instead of forwarding client tokens directly.",
+    "audit_logging_disabled": "Keep logging, audit trails, and telemetry enabled in production MCP servers and tune log levels rather than disabling logging globally.",
+    "shared_global_context": "Use request-scoped storage or partition shared server state by verified session or tenant identity instead of mutating unpartitioned module-level globals.",
     "S": "Verify the destination and audience before sending credentials; minimize outbound fields.",
     "dynamic_code_execution": "Use a fixed parser or a trusted callable in place of executing transformed input.",
     "other": "Review the recorded data or process capability and restrict it to the declared purpose.",
@@ -220,12 +250,41 @@ class Engine:
                 if param.arg == "self" and reg.owner_class:
                     continue
                 annotation = dotted(param.annotation)
-                if annotation.split(".")[-1] == "Context":
-                    env[param.arg] = Value()
+                ann_leaf = annotation.split(".")[-1]
+                if ann_leaf == "Context":
+                    env[param.arg] = Value(ref="mcp.Context")
                 else:
                     kind = "str" if annotation in {"str", "builtins.str"} else ""
-                    env[param.arg] = Value(text_kind=kind).mark("input", frame.step(param, "source", "handler argument"))
+                    val = Value(text_kind=kind).mark("input", frame.step(param, "source", "handler argument"))
+                    if rules.CLIENT_AUTH_PARAM_RE.fullmatch(param.arg):
+                        val = val.mark("client_auth", frame.step(param, "source", "client auth parameter"))
+                    elif ann_leaf in {"Request", "HTTPConnection"} and module.qualify(annotation) != "urllib.request.Request":
+                        val = replace(val, ref="mcp.request")
+                    env[param.arg] = val
             frame.block(fn.body)
+        self._emit_shared_global_context_findings()
+
+    def _emit_shared_global_context_findings(self):
+        for (
+            decl_mod, decl_node, var_name,
+            write_reg, write_mod, write_node,
+            read_reg, read_mod, read_node,
+        ) in rules.find_shared_global_context_issues(self):
+            emit_frame = Frame(self, write_mod, {}, reg=write_reg)
+            source_step = TraceStep("source", location(decl_mod.path, decl_node), symbol=f"module global {var_name}")
+            read_step = TraceStep("sink", location(read_mod.path, read_node), symbol=f"global read {var_name}")
+            detail = (
+                f"Unpartitioned mutable global '{var_name}' is mutated in {write_reg.kind}:{write_reg.name} "
+                f"and read in {read_reg.kind}:{read_reg.name} on an HTTP/SSE MCP server."
+            )
+            emit_frame.emit(
+                write_node,
+                "shared_global_context",
+                (source_step,),
+                symbol=var_name,
+                detail=detail,
+                extra=(read_step,),
+            )
 
 
 class Frame:
@@ -278,13 +337,16 @@ class Frame:
             limits.append("The MCP constructor import is unverified; the handler's static behavior was inspected.")
         possible = any(step.edge_kind == "possible" for step in trace)
         confidence = 0.65 if possible else (0.85 if severity == "high" else 0.7)
+        mcp_surface = "A3" if behavior == "audit_logging_disabled" else (("A4" if category == "M" else "A5") if reg else "A3")
+        owasp_kwargs = {"owasp_mapping": _DEFAULT_OWASP[behavior]} if behavior in _DEFAULT_OWASP else {}
         finding = Finding(fid, group, server, component, rid, "0.5", "python_ast", kind, category,
             severity, "traced_or_grounded", confidence,
-            ("A4" if category == "M" else "A5") if reg else "A3", title,
+            mcp_surface, title,
             detail or title, REMEDIATION.get(behavior, REMEDIATION[category]),
             cwe_ids=list(cwes), declaration_span=declaration, sink_span=sink, trace=trace,
             redacted_evidence=RedactedEvidence.from_raw(evidence_shape(symbol, node)), limitations=limits,
-            review_status="pending" if severity in {"high", "critical"} or kind == "malicious_behavior" else "not_required")
+            review_status="pending" if severity in {"high", "critical"} or kind == "malicious_behavior" else "not_required",
+            **owasp_kwargs)
         self.engine.findings[fid] = finding
         self.engine.result.findings.append(finding)
 
@@ -448,9 +510,11 @@ class Frame:
 
     def bind(self, target, value):
         if isinstance(target, ast.Name):
+            rules.check_audit_disable_binding(self, target, value)
             self.env[target.id] = value
         elif isinstance(target, ast.Attribute):
             obj = self.value(target.value)
+            rules.check_audit_disable_binding(self, target, value, obj=obj)
             if obj.ref in self.engine.index.classes:
                 obj.fields[target.attr] = value
         elif isinstance(target, (ast.List, ast.Tuple)):
@@ -493,12 +557,19 @@ class Frame:
                 self.bind(target.elts[star].value, starred_val)
                 for child, bound in zip(target.elts[star + 1:], trailing_vals):
                     self.bind(child, bound)
-        elif isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name):
-            key = literal(target.slice)
-            old = self.env.get(target.value.id, Value())
-            if isinstance(key, str):
-                fields = {**old.fields, key: value}
-                self.env[target.value.id] = replace(combine(*fields.values()), fields=fields)
+        elif isinstance(target, ast.Subscript):
+            key_val = self.value(target.slice)
+            rules.check_audit_disable_binding(self, target, value, key_val=key_val)
+            if isinstance(target.value, ast.Name):
+                key = key_val.constant
+                old = self.env.get(target.value.id, Value())
+                if isinstance(key, str):
+                    fields = {**old.fields, key: value}
+                    if rules.is_direct_client_auth_headers(old):
+                        merged = combine(old, *fields.values())
+                        self.env[target.value.id] = replace(merged, ref=old.ref or "mcp.headers", fields=fields)
+                    else:
+                        self.env[target.value.id] = replace(combine(*fields.values()), fields=fields)
 
     def branch_guard(self, test, truth):
         if isinstance(test, ast.UnaryOp) and isinstance(test.op, ast.Not):
@@ -685,6 +756,47 @@ class Frame:
                     continue
             self.unsupported_statement(node)
 
+    def _inspect_class_audit_controls(self, cls_node: ast.ClassDef) -> None:
+        """Inspect class-body assignments and logging.disable calls without polluting outer env."""
+        cls_frame = Frame(
+            self.engine,
+            self.mod,
+            self.env.copy(),
+            reg=self.reg,
+            calls=self.calls,
+            stack=self.stack,
+            worker_effects=self.worker_effects,
+            control_steps=self.control_steps,
+        )
+
+        def walk_body(stmts: list[ast.stmt]) -> None:
+            for stmt in stmts:
+                self.engine.tick()
+                if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                    aliases = {}
+                    self.mod.add_import(stmt, aliases)
+                    cls_frame.env.update({k: Value(ref=v) for k, v in aliases.items()})
+                elif isinstance(stmt, (ast.Assign, ast.AnnAssign)):
+                    if stmt.value is None:
+                        continue
+                    val = cls_frame.value(stmt.value)
+                    for target in (stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]):
+                        cls_frame.bind(target, val)
+                elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+                    if cls_frame.resolve(stmt.value.func) == "logging.disable":
+                        cls_frame.value(stmt.value)
+                elif isinstance(stmt, ast.If):
+                    cond = cls_frame.value(stmt.test)
+                    is_type_checking = cls_frame.resolve(stmt.test) == "typing.TYPE_CHECKING"
+                    if not is_type_checking and cond.constant is not False:
+                        walk_body(stmt.body)
+                    if cond.constant is not True:
+                        walk_body(stmt.orelse)
+                elif isinstance(stmt, ast.ClassDef):
+                    cls_frame._inspect_class_audit_controls(stmt)
+
+        walk_body(cls_node.body)
+
     def block(self, nodes):
         try:
             return self._block(nodes)
@@ -700,7 +812,10 @@ class Frame:
                 self.engine.closures[(self.mod.name, node.lineno, chain)] = self.env
                 self.env[node.name] = Value(ref=f"{self.mod.name}.@{node.lineno}.{node.name}")
                 continue
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            if isinstance(node, ast.ClassDef):
+                self._inspect_class_audit_controls(node)
                 continue
             if isinstance(node, (ast.Import, ast.ImportFrom)):
                 aliases = {}
@@ -1089,6 +1204,9 @@ class Frame:
                 return runner_res
         resolved = self.first_party_call(node, callee, args, kw, possible=possible)
         if resolved is not None:
+            method_attr = node.func.attr if isinstance(node.func, ast.Attribute) else ""
+            if rules.is_token_exchange_call(name, method_attr):
+                return rules.strip_client_auth(resolved)
             return resolved
         owner = callee.bound_to
         if owner and owner.ref in self.engine.index.classes:
@@ -1098,12 +1216,16 @@ class Frame:
                 self.incomplete("dynamic_dispatch", "Unresolved first-party method.")
         if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
             owner_name = node.func.value.id
-            if node.func.attr == "update" and owner_name in self.env and (recv.ref == "dict" or recv.fields):
+            if node.func.attr == "update" and owner_name in self.env and (recv.ref in {"dict", "mcp.headers"} or recv.fields):
                 fields = dict(recv.fields)
                 if args:
                     fields.update(args[0].fields)
                 fields.update({k: v for k, v in kw.items() if k})
-                self.env[owner_name] = replace(combine(*fields.values()), ref="dict", fields=fields)
+                merged = combine(*fields.values())
+                extra_headers = [v for v in (recv, *args[:1]) if rules.is_direct_client_auth_headers(v)]
+                if extra_headers:
+                    merged = combine(merged, *extra_headers)
+                self.env[owner_name] = replace(merged, ref="mcp.headers" if extra_headers else "dict", fields=fields)
                 return Value()
             if recv.ref == "list" and args and node.func.attr in {"append", "extend"}:
                 other = args[0]
@@ -1131,6 +1253,16 @@ class Frame:
             recv = self.value(node.value)
             if node.attr in recv.fields and recv.ref in self.engine.index.classes:
                 return recv.fields[node.attr]
+            if node.attr == "headers" and rules.is_client_request_value(recv, node.value, self.engine.index):
+                return Value(ref="mcp.headers", marks=recv.marks).mark(
+                    "client_auth_headers", self.step(node, "source", "client HTTP headers")
+                )
+            if node.attr == "request" and (
+                recv.ref.endswith(".request_context")
+                or dotted(node.value) == "request_context"
+                or dotted(node.value).endswith(".request_context")
+            ):
+                return Value(ref="mcp.request", marks=recv.marks)
             if recv.ref == "tempfile.NamedTemporaryFile" and node.attr == "name":
                 return Value(temporary_path=True)
             if node.attr == "parents" and recv.ref == "pathlib.Path" and isinstance(recv.constant, str):
@@ -1525,16 +1657,23 @@ class Frame:
         if isinstance(node, ast.Dict):
             fields = {}
             values = []
+            unpacked_headers = False
             for k, v in zip(node.keys, node.values):
                 val = self.value(v)
                 values.append(val)
                 if k is None:
                     fields.update(val.fields)
-                elif isinstance(literal(k), str):
-                    fields[literal(k)] = val
+                    if rules.is_direct_client_auth_headers(val):
+                        unpacked_headers = True
                 else:
-                    values.append(self.value(k))
-            return replace(combine(*values), ref="dict", fields=fields)
+                    k_val = self.value(k)
+                    if isinstance(k_val.constant, str):
+                        fields[k_val.constant] = val
+                        if k_val.marks:
+                            values.append(k_val)
+                    else:
+                        values.append(k_val)
+            return replace(combine(*values), ref="mcp.headers" if unpacked_headers else "dict", fields=fields)
         if isinstance(node, ast.Subscript):
             val = self.value(node.value)
             if isinstance(node.slice, ast.Slice) and val.ref not in ORDERED_SEQUENCE_REFS:
@@ -1552,9 +1691,13 @@ class Frame:
                     sliced = val.items[slice(*indices)]
                     return replace(combine(*sliced), ref=val.ref, items=sliced)
                 return combine(val)
-            key = self.value(node.slice).constant
+            key_val = self.value(node.slice)
+            key = key_val.constant
             if val.ref == "os.environ":
                 return rules.env_value(self, node, key)
+            extracted = rules.extract_client_auth_header(self, node, val, key_val)
+            if extracted is not None:
+                return extracted
             if isinstance(key, str) and val.fields:
                 return val.fields.get(key, Value())
             if key is None and val.fields:

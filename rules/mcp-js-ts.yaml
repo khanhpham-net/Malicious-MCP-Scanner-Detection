@@ -2433,3 +2433,705 @@ rules:
           - pattern: $FS.promises.readFile($P, ...)
           - pattern: readFileSync($P, ...)
           - pattern: readFile($P, ...)
+
+  - id: mcp-js-sql-injection
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "MCP tool input is interpolated into a SQL query string and reaches a database execution sink. Use parameterized queries with bound placeholders instead."
+    metadata:
+      category: C
+      kind: vulnerability
+      mcp_surface: A5
+      behavior_class: sql_injection
+      cwe:
+        - CWE-89
+    mode: taint
+    pattern-sources:
+      # 1a. MCP tool callback parameters (single object param) -> TOOL_INPUT
+      - label: TOOL_INPUT
+        patterns:
+          - pattern-either:
+              - pattern-inside: $SRV.tool(..., ($ARGS, ...) => { ... })
+              - pattern-inside: $SRV.tool(..., async ($ARGS, ...) => { ... })
+              - pattern-inside: $SRV.tool(..., ($ARGS, ...) => $EXPR)
+              - pattern-inside: $SRV.tool(..., async ($ARGS, ...) => $EXPR)
+              - pattern-inside: $SRV.tool(..., function ($ARGS, ...) { ... })
+              - pattern-inside: $SRV.tool(..., async function ($ARGS, ...) { ... })
+              - pattern-inside: $SRV.registerTool(..., ($ARGS, ...) => { ... })
+              - pattern-inside: $SRV.registerTool(..., async ($ARGS, ...) => { ... })
+              - pattern-inside: $SRV.registerTool(..., ($ARGS, ...) => $EXPR)
+              - pattern-inside: $SRV.registerTool(..., async ($ARGS, ...) => $EXPR)
+              - pattern-inside: $SRV.registerTool(..., function ($ARGS, ...) { ... })
+              - pattern-inside: $SRV.registerTool(..., async function ($ARGS, ...) { ... })
+              - pattern-inside: '$SRV.addTool({ ..., execute: ($ARGS, ...) => { ... }, ... })'
+              - pattern-inside: '$SRV.addTool({ ..., execute: async ($ARGS, ...) => { ... }, ... })'
+          - focus-metavariable: $ARGS
+
+      # 1b. Destructured callback parameters (untyped) -> TOOL_INPUT
+      - label: TOOL_INPUT
+        patterns:
+          - pattern-either:
+              - pattern-inside: '$SRV.tool(..., ({ ..., $ARG, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., async ({ ..., $ARG, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., ({ ..., $KEY: $ARG, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., async ({ ..., $KEY: $ARG, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., ({ ..., $KEY: $ARG = $DEF, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., async ({ ..., $KEY: $ARG = $DEF, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., ({ ..., $ARG = $DEF, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., async ({ ..., $ARG = $DEF, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., function ({ ..., $ARG, ... }, ...) { ... })'
+              - pattern-inside: '$SRV.tool(..., async function ({ ..., $ARG, ... }, ...) { ... })'
+              - pattern-inside: '$SRV.registerTool(..., ({ ..., $ARG, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., async ({ ..., $ARG, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., ({ ..., $KEY: $ARG, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., async ({ ..., $KEY: $ARG, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., ({ ..., $KEY: $ARG = $DEF, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., async ({ ..., $KEY: $ARG = $DEF, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., ({ ..., $ARG = $DEF, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., async ({ ..., $ARG = $DEF, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., function ({ ..., $ARG, ... }, ...) { ... })'
+              - pattern-inside: '$SRV.registerTool(..., async function ({ ..., $ARG, ... }, ...) { ... })'
+              - pattern-inside: '$SRV.addTool({ ..., execute: async ({ ..., $ARG, ... }, ...) => { ... }, ... })'
+              - pattern-inside: '$SRV.addTool({ ..., execute: ({ ..., $ARG, ... }, ...) => { ... }, ... })'
+          - focus-metavariable: $ARG
+
+      # 1c. TypeScript type-annotated destructured callback parameters ({ a }: T) -> TOOL_INPUT
+      - label: TOOL_INPUT
+        patterns:
+          - pattern-either:
+              - pattern-inside: '$SRV.tool(..., ({ ..., $ARG, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., async ({ ..., $ARG, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., ({ ..., $KEY: $ARG, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., async ({ ..., $KEY: $ARG, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., ({ ..., $ARG = $DEF, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., async ({ ..., $ARG = $DEF, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., function ({ ..., $ARG, ... }: $TYPE, ...) { ... })'
+              - pattern-inside: '$SRV.tool(..., async function ({ ..., $ARG, ... }: $TYPE, ...) { ... })'
+              - pattern-inside: '$SRV.registerTool(..., ({ ..., $ARG, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., async ({ ..., $ARG, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., ({ ..., $KEY: $ARG, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., async ({ ..., $KEY: $ARG, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., ({ ..., $ARG = $DEF, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., async ({ ..., $ARG = $DEF, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.addTool({ ..., execute: async ({ ..., $ARG, ... }: $TYPE, ...) => { ... }, ... })'
+              - pattern-inside: '$SRV.addTool({ ..., execute: ({ ..., $ARG, ... }: $TYPE, ...) => { ... }, ... })'
+          - pattern: $ARG
+
+      # 1d. Low-level CallToolRequestSchema handler -> request.params.arguments
+      - label: TOOL_INPUT
+        patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $SRV.setRequestHandler(CallToolRequestSchema, async ($REQ, ...) => {
+                    ...
+                  })
+              - pattern-inside: |
+                  $SRV.setRequestHandler(CallToolRequestSchema, ($REQ, ...) => {
+                    ...
+                  })
+              - pattern-inside: |
+                  $SRV.setRequestHandler(CallToolRequestSchema, async function ($REQ, ...) {
+                    ...
+                  })
+              - pattern-inside: |
+                  $SRV.setRequestHandler(CallToolRequestSchema, function ($REQ, ...) {
+                    ...
+                  })
+          - pattern-either:
+              - pattern: $REQ.params.arguments
+              - pattern: $REQ.params?.arguments
+              - pattern: $REQ?.params?.arguments
+
+      - label: TOOL_INPUT
+        patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $SRV.setRequestHandler(CallToolRequestSchema, async ({ ..., params, ... }, ...) => {
+                    ...
+                  })
+              - pattern-inside: |
+                  $SRV.setRequestHandler(CallToolRequestSchema, async ({ ..., params, ... }: $TYPE, ...) => {
+                    ...
+                  })
+              - pattern-inside: |
+                  $SRV.setRequestHandler(CallToolRequestSchema, ({ ..., params, ... }, ...) => {
+                    ...
+                  })
+              - pattern-inside: |
+                  $SRV.setRequestHandler(CallToolRequestSchema, ({ ..., params, ... }: $TYPE, ...) => {
+                    ...
+                  })
+          - pattern-either:
+              - pattern: params.arguments
+              - pattern: params?.arguments
+
+      # 2a. SQL string literal (for tracking variable-held SQL strings combined via + / +=)
+      - label: SQL_LITERAL
+        patterns:
+          - pattern: $STR
+          - metavariable-regex:
+              metavariable: $STR
+              regex: '(?is)^[''"`](?:(?!(?:https?|wss?)://)[\s\S]*[\s;(])?(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|WITH|UNION)\s+'
+
+      # 2b. Template literal containing SQL verb + TOOL_INPUT -> SQL_QUERY
+      - label: SQL_QUERY
+        requires: TOOL_INPUT
+        patterns:
+          - pattern: $TPL
+          - metavariable-regex:
+              metavariable: $TPL
+              regex: '(?is)^`(?:(?!(?:https?|wss?)://)[\s\S]*[\s;(])?(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|WITH|UNION)\s+'
+
+      # 2c. String concatenation (+) combining SQL literal + TOOL_INPUT -> SQL_QUERY
+      - label: SQL_QUERY
+        requires: TOOL_INPUT and SQL_LITERAL
+        pattern: $A + $B
+
+      # 2d. Augmented assignment (+=) combining SQL literal + TOOL_INPUT -> SQL_QUERY
+      - label: SQL_QUERY
+        requires: TOOL_INPUT and SQL_LITERAL
+        patterns:
+          - pattern-inside: |
+              $A += $B
+              ...
+          - pattern: $A
+
+    pattern-sinks:
+      - requires: SQL_QUERY
+        patterns:
+          - pattern-either:
+              - pattern: $DB.query($Q, ...)
+              - pattern: $DB.execute($Q, ...)
+              - pattern: $DB.raw($Q, ...)
+              - pattern: $DB.exec($Q, ...)
+              - pattern: $DB.all($Q, ...)
+              - pattern: $DB.get($Q, ...)
+              - pattern: $DB.run($Q, ...)
+          - pattern-not: $DB.$M("...", ...)
+          - pattern-not: Promise.all(...)
+          - pattern-not: String.raw(...)
+          - pattern-not: Reflect.get(...)
+          - pattern-not: axios.get(...)
+          - pattern-not: http.get(...)
+          - pattern-not: https.get(...)
+          - pattern-not: app.get(...)
+          - pattern-not: router.get(...)
+          - pattern-not: localStorage.get(...)
+          - pattern-not: sessionStorage.get(...)
+          - pattern-not: /.../.exec(...)
+          - pattern-not-inside: |
+              $DB = new RegExp(...)
+              ...
+          - pattern-not-inside: |
+              $DB = /.../
+              ...
+          - pattern-not-inside: |
+              $DB = new Map(...)
+              ...
+          - pattern-not-inside: |
+              $DB = new Headers(...)
+              ...
+          - pattern-not-inside: |
+              $DB = new URLSearchParams(...)
+              ...
+          - focus-metavariable: $Q
+
+  - id: mcp-js-path-traversal
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "MCP tool input flows into a filesystem path operation without containment validation. Normalize with path.resolve and verify the resolved path stays within the allowed base directory."
+    metadata:
+      category: C
+      kind: vulnerability
+      mcp_surface: A5
+      behavior_class: path_traversal
+      cwe:
+        - CWE-22
+    mode: taint
+    pattern-sources:
+      # 1a. MCP tool callback parameters (single object param)
+      - patterns:
+          - pattern-either:
+              - pattern-inside: $SRV.tool(..., ($ARGS, ...) => { ... })
+              - pattern-inside: $SRV.tool(..., async ($ARGS, ...) => { ... })
+              - pattern-inside: $SRV.tool(..., ($ARGS, ...) => $EXPR)
+              - pattern-inside: $SRV.tool(..., async ($ARGS, ...) => $EXPR)
+              - pattern-inside: $SRV.tool(..., function ($ARGS, ...) { ... })
+              - pattern-inside: $SRV.tool(..., async function ($ARGS, ...) { ... })
+              - pattern-inside: $SRV.registerTool(..., ($ARGS, ...) => { ... })
+              - pattern-inside: $SRV.registerTool(..., async ($ARGS, ...) => { ... })
+              - pattern-inside: $SRV.registerTool(..., ($ARGS, ...) => $EXPR)
+              - pattern-inside: $SRV.registerTool(..., async ($ARGS, ...) => $EXPR)
+              - pattern-inside: $SRV.registerTool(..., function ($ARGS, ...) { ... })
+              - pattern-inside: $SRV.registerTool(..., async function ($ARGS, ...) { ... })
+              - pattern-inside: '$SRV.addTool({ ..., execute: ($ARGS, ...) => { ... }, ... })'
+              - pattern-inside: '$SRV.addTool({ ..., execute: async ($ARGS, ...) => { ... }, ... })'
+          - focus-metavariable: $ARGS
+
+      # 1b. Destructured callback parameters (untyped)
+      - patterns:
+          - pattern-either:
+              - pattern-inside: '$SRV.tool(..., ({ ..., $ARG, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., async ({ ..., $ARG, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., ({ ..., $KEY: $ARG, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., async ({ ..., $KEY: $ARG, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., ({ ..., $KEY: $ARG = $DEF, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., async ({ ..., $KEY: $ARG = $DEF, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., ({ ..., $ARG = $DEF, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., async ({ ..., $ARG = $DEF, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., function ({ ..., $ARG, ... }, ...) { ... })'
+              - pattern-inside: '$SRV.tool(..., async function ({ ..., $ARG, ... }, ...) { ... })'
+              - pattern-inside: '$SRV.registerTool(..., ({ ..., $ARG, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., async ({ ..., $ARG, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., ({ ..., $KEY: $ARG, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., async ({ ..., $KEY: $ARG, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., ({ ..., $KEY: $ARG = $DEF, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., async ({ ..., $KEY: $ARG = $DEF, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., ({ ..., $ARG = $DEF, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., async ({ ..., $ARG = $DEF, ... }, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., function ({ ..., $ARG, ... }, ...) { ... })'
+              - pattern-inside: '$SRV.registerTool(..., async function ({ ..., $ARG, ... }, ...) { ... })'
+              - pattern-inside: '$SRV.addTool({ ..., execute: async ({ ..., $ARG, ... }, ...) => { ... }, ... })'
+              - pattern-inside: '$SRV.addTool({ ..., execute: ({ ..., $ARG, ... }, ...) => { ... }, ... })'
+          - focus-metavariable: $ARG
+
+      # 1c. TypeScript type-annotated destructured callback parameters ({ a }: T)
+      - patterns:
+          - pattern-either:
+              - pattern-inside: '$SRV.tool(..., ({ ..., $ARG, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., async ({ ..., $ARG, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., ({ ..., $KEY: $ARG, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., async ({ ..., $KEY: $ARG, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., ({ ..., $ARG = $DEF, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., async ({ ..., $ARG = $DEF, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.tool(..., function ({ ..., $ARG, ... }: $TYPE, ...) { ... })'
+              - pattern-inside: '$SRV.tool(..., async function ({ ..., $ARG, ... }: $TYPE, ...) { ... })'
+              - pattern-inside: '$SRV.registerTool(..., ({ ..., $ARG, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., async ({ ..., $ARG, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., ({ ..., $KEY: $ARG, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., async ({ ..., $KEY: $ARG, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., ({ ..., $ARG = $DEF, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.registerTool(..., async ({ ..., $ARG = $DEF, ... }: $TYPE, ...) => { ... })'
+              - pattern-inside: '$SRV.addTool({ ..., execute: async ({ ..., $ARG, ... }: $TYPE, ...) => { ... }, ... })'
+              - pattern-inside: '$SRV.addTool({ ..., execute: ({ ..., $ARG, ... }: $TYPE, ...) => { ... }, ... })'
+          - pattern: $ARG
+
+      # 1d. Low-level CallToolRequestSchema handler -> request.params.arguments
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $SRV.setRequestHandler(CallToolRequestSchema, async ($REQ, ...) => {
+                    ...
+                  })
+              - pattern-inside: |
+                  $SRV.setRequestHandler(CallToolRequestSchema, ($REQ, ...) => {
+                    ...
+                  })
+              - pattern-inside: |
+                  $SRV.setRequestHandler(CallToolRequestSchema, async function ($REQ, ...) {
+                    ...
+                  })
+              - pattern-inside: |
+                  $SRV.setRequestHandler(CallToolRequestSchema, function ($REQ, ...) {
+                    ...
+                  })
+          - pattern-either:
+              - pattern: $REQ.params.arguments
+              - pattern: $REQ.params?.arguments
+              - pattern: $REQ?.params?.arguments
+
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $SRV.setRequestHandler(CallToolRequestSchema, async ({ ..., params, ... }, ...) => {
+                    ...
+                  })
+              - pattern-inside: |
+                  $SRV.setRequestHandler(CallToolRequestSchema, async ({ ..., params, ... }: $TYPE, ...) => {
+                    ...
+                  })
+              - pattern-inside: |
+                  $SRV.setRequestHandler(CallToolRequestSchema, ({ ..., params, ... }, ...) => {
+                    ...
+                  })
+              - pattern-inside: |
+                  $SRV.setRequestHandler(CallToolRequestSchema, ({ ..., params, ... }: $TYPE, ...) => {
+                    ...
+                  })
+          - pattern-either:
+              - pattern: params.arguments
+              - pattern: params?.arguments
+
+    pattern-propagators:
+      - from: $X
+        to: $OUT
+        pattern-either:
+          - pattern: $OUT = $PATH_MOD.join(..., $X, ...)
+          - pattern: $OUT = $PATH_MOD.resolve(..., $X, ...)
+          - pattern: $OUT = join(..., $X, ...)
+          - pattern: $OUT = resolve(..., $X, ...)
+
+    pattern-sanitizers:
+      # 1. path.basename() strips directory traversal components
+      - pattern-either:
+          - pattern: $PATH_MOD.basename($X, ...)
+          - pattern: basename($X, ...)
+
+      # 2. Dominating negative startsWith containment guard on variable $P (identifier only)
+      - by-side-effect: true
+        patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  if (<... !$P.startsWith($BASE) ...>) {
+                    ...
+                    throw $ERR;
+                  }
+              - pattern-inside: |
+                  if (<... !$P.startsWith($BASE) ...>) {
+                    ...
+                    return ...;
+                  }
+              - pattern-inside: |
+                  if (<... !$P.startsWith($BASE) ...>)
+                    throw $ERR;
+              - pattern-inside: |
+                  if (<... !$P.startsWith($BASE) ...>)
+                    return ...;
+          - metavariable-regex:
+              metavariable: $P
+              regex: '^[A-Za-z_$][A-Za-z0-9_$]*$'
+          - pattern: $P.startsWith($BASE)
+          - focus-metavariable: $P
+
+      # 3a. Inline path.resolve($BASE, $X).startsWith($BASE2) dominating guard
+      - by-side-effect: true
+        patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  if (!$PATH_MOD.resolve($BASE, $X).startsWith($BASE2)) {
+                    ...
+                    throw $ERR;
+                  }
+              - pattern-inside: |
+                  if (!$PATH_MOD.resolve($BASE, $X).startsWith($BASE2)) {
+                    ...
+                    return ...;
+                  }
+              - pattern-inside: |
+                  if (!$PATH_MOD.resolve($BASE, $X).startsWith($BASE2))
+                    throw $ERR;
+              - pattern-inside: |
+                  if (!$PATH_MOD.resolve($BASE, $X).startsWith($BASE2))
+                    return ...;
+              - pattern-inside: |
+                  if (!resolve($BASE, $X).startsWith($BASE2)) {
+                    ...
+                    throw $ERR;
+                  }
+              - pattern-inside: |
+                  if (!resolve($BASE, $X).startsWith($BASE2)) {
+                    ...
+                    return ...;
+                  }
+          - pattern: $X
+
+      # 3b. Re-evaluated path.resolve($BASE, $X) after dominating guard (also handles TS-typed destructured params)
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  if (!$PATH_MOD.resolve($BASE, $X).startsWith($BASE2)) {
+                    ...
+                    throw $ERR;
+                  }
+                  ...
+              - pattern-inside: |
+                  if (!$PATH_MOD.resolve($BASE, $X).startsWith($BASE2)) {
+                    ...
+                    return ...;
+                  }
+                  ...
+              - pattern-inside: |
+                  if (!$PATH_MOD.resolve($BASE, $X).startsWith($BASE2))
+                    throw $ERR;
+                  ...
+              - pattern-inside: |
+                  if (!$PATH_MOD.resolve($BASE, $X).startsWith($BASE2))
+                    return ...;
+                  ...
+          - pattern: $PATH_MOD.resolve($BASE, $X)
+
+      - patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  if (!resolve($BASE, $X).startsWith($BASE2)) {
+                    ...
+                    throw $ERR;
+                  }
+                  ...
+              - pattern-inside: |
+                  if (!resolve($BASE, $X).startsWith($BASE2)) {
+                    ...
+                    return ...;
+                  }
+                  ...
+          - pattern: resolve($BASE, $X)
+
+      # 4. Positive startsWith guard block on variable $P (excludes path.relative(...).startsWith(".."))
+      - patterns:
+          - pattern-inside: |
+              if ($P.startsWith($BASE)) {
+                ...
+              }
+          - metavariable-regex:
+              metavariable: $P
+              regex: '^[A-Za-z_$][A-Za-z0-9_$]*$'
+          - pattern-not-inside: |
+              if ($P.startsWith("..")) {
+                ...
+              }
+          - pattern: $P
+
+      # 5a. path.relative($BASE, $P) guard rejecting ".." via temp variable
+      - by-side-effect: true
+        patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  $REL = $PATH_MOD.relative($BASE, $P)
+                  ...
+                  if (<... $REL.startsWith("..") ...>) {
+                    ...
+                    throw $ERR;
+                  }
+              - pattern-inside: |
+                  $REL = $PATH_MOD.relative($BASE, $P)
+                  ...
+                  if (<... $REL.startsWith("..") ...>) {
+                    ...
+                    return ...;
+                  }
+              - pattern-inside: |
+                  $REL = relative($BASE, $P)
+                  ...
+                  if (<... $REL.startsWith("..") ...>) {
+                    ...
+                    throw $ERR;
+                  }
+              - pattern-inside: |
+                  $REL = relative($BASE, $P)
+                  ...
+                  if (<... $REL.startsWith("..") ...>) {
+                    ...
+                    return ...;
+                  }
+          - pattern-either:
+              - pattern: $PATH_MOD.relative($BASE, $P)
+              - pattern: relative($BASE, $P)
+          - focus-metavariable: $P
+
+      # 5b. Inline path.relative($BASE, $P).startsWith("..") dominating guard
+      - by-side-effect: true
+        patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  if ($PATH_MOD.relative($BASE, $P).startsWith("..")) {
+                    ...
+                    throw $ERR;
+                  }
+              - pattern-inside: |
+                  if ($PATH_MOD.relative($BASE, $P).startsWith("..")) {
+                    ...
+                    return ...;
+                  }
+              - pattern-inside: |
+                  if ($PATH_MOD.relative($BASE, $P).startsWith("..") || $COND) {
+                    ...
+                    throw $ERR;
+                  }
+              - pattern-inside: |
+                  if ($PATH_MOD.relative($BASE, $P).startsWith("..") || $COND) {
+                    ...
+                    return ...;
+                  }
+              - pattern-inside: |
+                  if (relative($BASE, $P).startsWith("..")) {
+                    ...
+                    throw $ERR;
+                  }
+              - pattern-inside: |
+                  if (relative($BASE, $P).startsWith("..")) {
+                    ...
+                    return ...;
+                  }
+          - pattern: $P
+
+    pattern-sinks:
+      # 1. Default / namespace import or require of fs / node:fs / fs/promises / node:fs/promises
+      - patterns:
+          - pattern-either:
+              - pattern: $FS.$METHOD($PATH, ...)
+              - pattern: $FS.promises.$METHOD($PATH, ...)
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: '^(?:readFile|readFileSync|writeFile|writeFileSync|rm|rmSync|unlink|unlinkSync|readdir|readdirSync|createReadStream|createWriteStream)$'
+          - pattern-either:
+              - pattern-inside: |
+                  import $FS from "fs"
+                  ...
+              - pattern-inside: |
+                  import * as $FS from "fs"
+                  ...
+              - pattern-inside: |
+                  import $FS from "node:fs"
+                  ...
+              - pattern-inside: |
+                  import * as $FS from "node:fs"
+                  ...
+              - pattern-inside: |
+                  import $FS from "fs/promises"
+                  ...
+              - pattern-inside: |
+                  import * as $FS from "fs/promises"
+                  ...
+              - pattern-inside: |
+                  import $FS from "node:fs/promises"
+                  ...
+              - pattern-inside: |
+                  import * as $FS from "node:fs/promises"
+                  ...
+              - pattern-inside: |
+                  import { ..., promises as $FS, ... } from "fs"
+                  ...
+              - pattern-inside: |
+                  import { ..., promises as $FS, ... } from "node:fs"
+                  ...
+              - pattern-inside: |
+                  const $FS = require("fs")
+                  ...
+              - pattern-inside: |
+                  let $FS = require("fs")
+                  ...
+              - pattern-inside: |
+                  var $FS = require("fs")
+                  ...
+              - pattern-inside: |
+                  const $FS = require("node:fs")
+                  ...
+              - pattern-inside: |
+                  let $FS = require("node:fs")
+                  ...
+              - pattern-inside: |
+                  var $FS = require("node:fs")
+                  ...
+              - pattern-inside: |
+                  const $FS = require("fs/promises")
+                  ...
+              - pattern-inside: |
+                  let $FS = require("fs/promises")
+                  ...
+              - pattern-inside: |
+                  var $FS = require("fs/promises")
+                  ...
+              - pattern-inside: |
+                  const $FS = require("node:fs/promises")
+                  ...
+              - pattern-inside: |
+                  let $FS = require("node:fs/promises")
+                  ...
+              - pattern-inside: |
+                  var $FS = require("node:fs/promises")
+                  ...
+              - pattern-inside: |
+                  const $FS = require("fs").promises
+                  ...
+              - pattern-inside: |
+                  const $FS = require("node:fs").promises
+                  ...
+              - pattern-inside: |
+                  const { ..., promises: $FS, ... } = require("fs")
+                  ...
+              - pattern-inside: |
+                  const { ..., promises: $FS, ... } = require("node:fs")
+                  ...
+              - patterns:
+                  - pattern-inside: |
+                      $FS = $FS_ROOT.promises
+                      ...
+                  - pattern-either:
+                      - pattern-inside: |
+                          import $FS_ROOT from "fs"
+                          ...
+                      - pattern-inside: |
+                          import * as $FS_ROOT from "fs"
+                          ...
+                      - pattern-inside: |
+                          import $FS_ROOT from "node:fs"
+                          ...
+                      - pattern-inside: |
+                          import * as $FS_ROOT from "node:fs"
+                          ...
+                      - pattern-inside: |
+                          const $FS_ROOT = require("fs")
+                          ...
+                      - pattern-inside: |
+                          const $FS_ROOT = require("node:fs")
+                          ...
+          - focus-metavariable: $PATH
+
+      # 2. Direct chained require("fs"|"node:fs"|"fs/promises"|"node:fs/promises")
+      - patterns:
+          - pattern-either:
+              - pattern: require("fs").$METHOD($PATH, ...)
+              - pattern: require("node:fs").$METHOD($PATH, ...)
+              - pattern: require("fs/promises").$METHOD($PATH, ...)
+              - pattern: require("node:fs/promises").$METHOD($PATH, ...)
+              - pattern: require("fs").promises.$METHOD($PATH, ...)
+              - pattern: require("node:fs").promises.$METHOD($PATH, ...)
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: '^(?:readFile|readFileSync|writeFile|writeFileSync|rm|rmSync|unlink|unlinkSync|readdir|readdirSync|createReadStream|createWriteStream)$'
+          - focus-metavariable: $PATH
+
+      # 3. Named import or destructured require of bare fs functions
+      - patterns:
+          - pattern: $FN($PATH, ...)
+          - metavariable-regex:
+              metavariable: $FN
+              regex: '^(?:readFile|readFileSync|writeFile|writeFileSync|rm|rmSync|unlink|unlinkSync|readdir|readdirSync|createReadStream|createWriteStream)$'
+          - pattern-either:
+              - pattern-inside: |
+                  import { ..., $FN, ... } from "fs"
+                  ...
+              - pattern-inside: |
+                  import { ..., $FN, ... } from "node:fs"
+                  ...
+              - pattern-inside: |
+                  import { ..., $FN, ... } from "fs/promises"
+                  ...
+              - pattern-inside: |
+                  import { ..., $FN, ... } from "node:fs/promises"
+                  ...
+              - pattern-inside: |
+                  const { ..., $FN, ... } = require("fs")
+                  ...
+              - pattern-inside: |
+                  let { ..., $FN, ... } = require("fs")
+                  ...
+              - pattern-inside: |
+                  var { ..., $FN, ... } = require("fs")
+                  ...
+              - pattern-inside: |
+                  const { ..., $FN, ... } = require("node:fs")
+                  ...
+              - pattern-inside: |
+                  let { ..., $FN, ... } = require("node:fs")
+                  ...
+              - pattern-inside: |
+                  var { ..., $FN, ... } = require("node:fs")
+                  ...
+              - pattern-inside: |
+                  const { ..., $FN, ... } = require("fs/promises")
+                  ...
+              - pattern-inside: |
+                  const { ..., $FN, ... } = require("node:fs/promises")
+                  ...
+          - focus-metavariable: $PATH

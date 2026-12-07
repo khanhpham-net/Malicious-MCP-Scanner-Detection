@@ -377,6 +377,90 @@ def _extract_remote_spec_scheme(spec: str) -> str | None:
     return None
 
 
+_FLOATING_DEPENDENCY_SPECS = frozenset({"latest", "*", "x", "", "next", "canary", "nightly"})
+
+
+def _build_floating_version_finding(
+    *,
+    record: SourceFileRecord,
+    server_id: str,
+    dep_section: str,
+    pkg_name: str,
+) -> Finding:
+    """Build a structural finding for an unbounded floating dependency specifier."""
+    line_no = _find_section_key_line(record.text or "", dep_section, pkg_name)
+    escaped_pkg = pkg_name.replace("~", "~0").replace("/", "~1")
+    json_pointer = f"/{dep_section}/{escaped_pkg}"
+    span = SourceSpan(
+        path=record.rel_path,
+        start_line=line_no,
+        end_line=line_no,
+        json_pointer=json_pointer,
+    )
+    rule_id = "mcp-pkg-floating-version"
+    loc_suffix = f":{line_no}" if line_no is not None else ""
+    safe_snippet = (
+        f"{record.rel_path}{loc_suffix} ({json_pointer}): "
+        "unbounded floating dependency version specifier"
+    )
+    return Finding(
+        finding_id=make_finding_id(server_id, rule_id, span),
+        root_cause_group_id=make_root_cause_group_id(
+            server_id=server_id,
+            component="bootstrap",
+            root_behavior=f"floating_dep_{dep_section}_{pkg_name}",
+            primary_span=span,
+        ),
+        server_id=server_id,
+        component="bootstrap",
+        rule_id=rule_id,
+        rule_version="0.5",
+        detector="package_json_analyzer",
+        kind="config_risk",
+        category="supply_chain",
+        severity="low",
+        evidence_strength="verified",
+        confidence=0.85,
+        mcp_surface="A3",
+        title=f"Package manifest declares unbounded floating dependency version ({pkg_name})",
+        reasoning=(
+            f"Dependency '{pkg_name}' in {dep_section} of {record.rel_path} uses an "
+            "unbounded floating version specifier (e.g. latest, *, next, canary) "
+            "instead of a pinned or bounded semver range."
+        ),
+        remediation=(
+            "Pin dependencies to exact or bounded semver ranges and commit a lockfile "
+            "so installs are reproducible and cannot silently pick up tampered releases."
+        ),
+        owasp_mapping=OwaspMapping(
+            status="mapped",
+            primary_id="MCP04:2025",
+            primary_name="Software Supply Chain Attacks & Dependency Tampering",
+            llm_top10_ids=("LLM03:2025",),
+            predicate_rationale=(
+                f"Unbounded floating version specifier declared in package.json {dep_section}; "
+                "any newly published release is installed without review."
+            ),
+        ),
+        cwe_ids=["CWE-829"],
+        sink_span=span,
+        trace=[
+            TraceStep(
+                role="sink",
+                span=span,
+                symbol=f"package.json#{dep_section}.{pkg_name}",
+                edge_kind="definite",
+            )
+        ],
+        redacted_evidence=RedactedEvidence(snippet=safe_snippet, secrets_redacted=True),
+        limitations=[
+            "Static inspection only; resolved installed version was not determined.",
+        ],
+        evidence_sources=["package_json_analyzer"],
+        review_status="not_required",
+    )
+
+
 def _resolve_snapshot_entrypoint(
     manifest_rel_path: str,
     raw_target: str,
@@ -483,6 +567,16 @@ def _analyze_single_package_json(
         for pkg_name in sorted(deps.keys()):
             spec = deps[pkg_name]
             if not isinstance(spec, str):
+                continue
+            if spec.strip().lower() in _FLOATING_DEPENDENCY_SPECS:
+                findings.append(
+                    _build_floating_version_finding(
+                        record=record,
+                        server_id=server_id,
+                        dep_section=dep_section,
+                        pkg_name=pkg_name,
+                    )
+                )
                 continue
             scheme = _extract_remote_spec_scheme(spec)
             if scheme is None:

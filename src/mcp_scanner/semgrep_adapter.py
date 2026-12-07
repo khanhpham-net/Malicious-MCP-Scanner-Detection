@@ -241,6 +241,109 @@ _DEFAULT_RULE_DEFAULTS: dict[str, dict[str, Any]] = {
         "cwe": ["CWE-22"],
         "remediation": "Resolve candidate paths and enforce Path.resolve().is_relative_to(ROOT) on a dominating control-flow branch before opening.",
     },
+    "mcp-py-sql-injection": {
+        "category": "C",
+        "kind": "vulnerability",
+        "mcp_surface": "A5",
+        "behavior_class": "sql_injection",
+        "cwe": ["CWE-89"],
+        "owasp_primary": "MCP05:2025",
+        "owasp_primary_name": "Command Injection & Execution",
+        "remediation": "Use parameterized SQL queries or bound placeholders instead of string formatting or concatenation.",
+        "owasp_rationale": "MCP tool input flows into a dynamically constructed SQL statement without parameterization.",
+    },
+    "mcp-py-insecure-network-bind": {
+        "category": "config_auth",
+        "kind": "config_risk",
+        "mcp_surface": "A2",
+        "behavior_class": "insecure_network_bind",
+        "cwe": ["CWE-668"],
+        "owasp_primary": "MCP07:2025",
+        "owasp_primary_name": "Insufficient Authentication & Authorization",
+        "owasp_secondary": ("MCP04:2025",),
+        "remediation": "Bind MCP HTTP/SSE transports to loopback (127.0.0.1/::1), restrict CORS allow_origins to trusted origins, and enforce authentication.",
+        "owasp_rationale": "MCP server network configuration binds to all interfaces or enables wildcard CORS origins without access isolation.",
+    },
+    "mcp-py-auth-verify-disabled": {
+        "category": "config_auth",
+        "kind": "vulnerability",
+        "mcp_surface": "A5",
+        "behavior_class": "auth_verify_disabled",
+        "cwe": ["CWE-295", "CWE-347"],
+        "owasp_primary": "MCP07:2025",
+        "owasp_primary_name": "Insufficient Authentication & Authorization",
+        "remediation": "Enable TLS certificate verification and enforce cryptographic JWT signature validation in all client and server calls.",
+        "owasp_rationale": "TLS certificate verification or JWT signature validation is explicitly disabled, bypassing authentication and transport trust checks.",
+    },
+    "mcp-js-sql-injection": {
+        "category": "C",
+        "kind": "vulnerability",
+        "mcp_surface": "A5",
+        "behavior_class": "sql_injection",
+        "cwe": ["CWE-89"],
+        "owasp_primary": "MCP05:2025",
+        "owasp_primary_name": "Command Injection & Execution",
+        "remediation": "Use parameterized queries or prepared statements instead of interpolating untrusted input into SQL strings.",
+        "owasp_rationale": "Untrusted MCP tool input or dynamically interpolated SQL reaches a database query execution sink.",
+    },
+    "mcp-js-path-traversal": {
+        "category": "C",
+        "kind": "vulnerability",
+        "mcp_surface": "A5",
+        "behavior_class": "path_traversal",
+        "cwe": ["CWE-22"],
+        "owasp_primary": "MCP05:2025",
+        "owasp_primary_name": "Command Injection & Execution",
+        "owasp_secondary": ("MCP02:2025",),
+        "remediation": "Resolve candidate filesystem paths with path.resolve() and enforce containment within an allowed root directory before file access.",
+        "owasp_rationale": "Untrusted MCP tool input reaches a filesystem access or deletion sink without verified root-directory containment.",
+    },
+    "mcp-js-insecure-network-bind": {
+        "category": "config_auth",
+        "kind": "config_risk",
+        "mcp_surface": "A2",
+        "behavior_class": "insecure_network_bind",
+        "cwe": ["CWE-668"],
+        "owasp_primary": "MCP07:2025",
+        "owasp_primary_name": "Insufficient Authentication & Authorization",
+        "owasp_secondary": ("MCP04:2025",),
+        "remediation": "Bind MCP HTTP/SSE servers to localhost/127.0.0.1, replace wildcard CORS origins with an explicit allowlist, and enforce authentication.",
+        "owasp_rationale": "MCP server binds to a wildcard interface (0.0.0.0) or allows wildcard CORS origins, exposing endpoints without access isolation.",
+    },
+    "mcp-js-auth-verify-disabled": {
+        "category": "config_auth",
+        "kind": "vulnerability",
+        "mcp_surface": "A5",
+        "behavior_class": "auth_verify_disabled",
+        "cwe": ["CWE-295", "CWE-347"],
+        "owasp_primary": "MCP07:2025",
+        "owasp_primary_name": "Insufficient Authentication & Authorization",
+        "remediation": "Remove rejectUnauthorized: false and NODE_TLS_REJECT_UNAUTHORIZED=0 so Node.js verifies peer TLS certificates.",
+        "owasp_rationale": "TLS certificate verification is explicitly disabled in Node.js client or runtime configuration, undermining transport trust verification.",
+    },
+    "mcp-js-sensitive-log-output": {
+        "category": "other",
+        "kind": "semantic_indicator",
+        "mcp_surface": "A5",
+        "behavior_class": "sensitive_log_output",
+        "cwe": ["CWE-532"],
+        "owasp_primary": "MCP01:2025",
+        "owasp_primary_name": "Token Mismanagement & Secret Exposure",
+        "owasp_secondary": ("MCP08:2025",),
+        "remediation": "Redact or omit credentials, authorization headers, and sensitive environment variables before writing application logs.",
+        "owasp_rationale": "Sensitive environment variables or authorization headers flow into logging sinks, risking secret exposure in telemetry.",
+    },
+    "mcp-js-token-passthrough": {
+        "category": "config_auth",
+        "kind": "vulnerability",
+        "mcp_surface": "A5",
+        "behavior_class": "token_passthrough",
+        "cwe": ["CWE-287"],
+        "owasp_primary": "MCP07:2025",
+        "owasp_primary_name": "Insufficient Authentication & Authorization",
+        "remediation": "Validate caller tokens for audience/scope and exchange them for least-privilege downstream credentials instead of forwarding raw tokens.",
+        "owasp_rationale": "Caller authentication tokens or authorization headers are forwarded directly to downstream HTTP requests without token exchange.",
+    },
 }
 
 _FLASK_IMPORT_RE = re.compile(r"(?m)^\s*(?:from\s+flask\b|import\s+flask\b)")
@@ -353,6 +456,56 @@ def _structural_safe_evidence(rule_id: str, behavior_class: str, span: SourceSpa
     return RedactedEvidence(
         snippet=f"{loc} matched {rule_id} ({behavior_class})",
         secrets_redacted=True,
+    )
+
+
+def _build_semgrep_owasp_mapping(
+    rule_id: str,
+    kind: str,
+    behavior_class: str,
+    meta: dict[str, Any],
+    defaults: dict[str, Any],
+) -> OwaspMapping:
+    """Build OwaspMapping from rule metadata/defaults while keeping legacy unmapped behavior unchanged."""
+    if kind == "capability_info":
+        return OwaspMapping(
+            status="not_applicable",
+            predicate_rationale="Informational capability matched by Semgrep rule.",
+        )
+    raw_primary = meta.get("owasp_primary") or defaults.get("owasp_primary")
+    primary_id = str(raw_primary).strip() if raw_primary else ""
+    if not primary_id:
+        return OwaspMapping(
+            status="pending_review",
+            predicate_rationale=f"Matched Semgrep rule '{rule_id}' ({behavior_class}); awaiting OWASP predicate enrichment.",
+        )
+    raw_secondary = (
+        meta.get("owasp_secondary")
+        if meta.get("owasp_secondary") is not None
+        else defaults.get("owasp_secondary", ())
+    )
+    secondary_candidates = [raw_secondary] if isinstance(raw_secondary, str) else list(raw_secondary)
+    secondary_ids = tuple(
+        dict.fromkeys(
+            sec
+            for item in secondary_candidates
+            if (sec := str(item).strip()) and sec != primary_id
+        )
+    )
+    raw_primary_name = meta.get("owasp_primary_name") or defaults.get("owasp_primary_name")
+    primary_name = str(raw_primary_name).strip() if raw_primary_name else None
+    raw_rationale = meta.get("owasp_rationale") or defaults.get("owasp_rationale")
+    rationale = (
+        str(raw_rationale).strip()
+        if raw_rationale and str(raw_rationale).strip()
+        else f"Matched Semgrep rule '{rule_id}' ({behavior_class})."
+    )
+    return OwaspMapping(
+        status="mapped",
+        primary_id=primary_id,
+        primary_name=primary_name,
+        secondary_ids=secondary_ids,
+        predicate_rationale=rationale,
     )
 
 
@@ -713,20 +866,13 @@ def scan_inventory_with_semgrep(
                 )
                 safe_ev = _structural_safe_evidence(rule_id, behavior_class, sink_span)
                 remediation = str(
-                    defaults.get("remediation")
+                    meta.get("remediation")
+                    or defaults.get("remediation")
                     or "Review the matched sink, restrict untrusted inputs, and verify alignment with declared MCP server functionality."
                 )
 
-                owasp = (
-                    OwaspMapping(
-                        status="not_applicable",
-                        predicate_rationale="Informational capability matched by Semgrep rule.",
-                    )
-                    if kind == "capability_info"
-                    else OwaspMapping(
-                        status="pending_review",
-                        predicate_rationale=f"Matched Semgrep rule '{rule_id}' ({behavior_class}); awaiting OWASP predicate enrichment.",
-                    )
+                owasp = _build_semgrep_owasp_mapping(
+                    rule_id, kind, behavior_class, meta, defaults
                 )
 
                 findings_by_id[finding_id] = Finding(

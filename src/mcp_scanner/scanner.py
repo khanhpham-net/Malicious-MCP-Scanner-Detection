@@ -59,7 +59,7 @@ from .source_inventory import (
     DEFAULT_MAX_FILES,
     SourceInventory,
     collect_source_inventory,
-    is_mcp_config_filename,
+    is_mcp_config_path,
 )
 
 DEFAULT_BUDGET_CUTOFF_SECONDS = 50.0
@@ -113,6 +113,10 @@ _TEST_OR_SPEC_PATH_RE = re.compile(
 _PATTERN_ONLY_TEST_DEMOTABLE_RULES: frozenset[str] = frozenset({
     "mcp-js-child-process-exec",
     "mcp-js-dynamic-code-exec",
+    "mcp-js-insecure-network-bind",
+    "mcp-js-auth-verify-disabled",
+    "mcp-py-insecure-network-bind",
+    "mcp-py-auth-verify-disabled",
 })
 _TEST_SINK_DEMOTION_LIMITATION = (
     "Matched pattern-only sink inside a test/spec file with no observed MCP handler or install-hook reachability."
@@ -140,7 +144,7 @@ def _is_profile_source_path(rel_path: str) -> bool:
         return True
     if name.startswith("requirements") and name.endswith(".txt"):
         return True
-    if is_mcp_config_filename(name):
+    if is_mcp_config_path(rel_path):
         return True
     return False
 

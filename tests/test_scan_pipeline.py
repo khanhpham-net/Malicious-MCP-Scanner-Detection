@@ -631,6 +631,347 @@ class ScanPipelineTests(unittest.TestCase):
                 self.assertEqual(locked.review_status, "pending")
                 self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, locked.limitations)
 
+    def test_demote_unreferenced_test_sink_new_pattern_vs_taint_rules(self) -> None:
+        from mcp_scanner.models import OwaspMapping
+        from mcp_scanner.scanner import (
+            _PATTERN_ONLY_TEST_DEMOTABLE_RULES,
+            _TEST_SINK_DEMOTION_LIMITATION,
+            _demote_unreferenced_test_sink_findings,
+        )
+
+        new_pattern_rules = (
+            ("mcp-js-insecure-network-bind", "tests/network.spec.ts", "config_risk", "config_auth", "medium", "A2", "MCP07:2025"),
+            ("mcp-js-auth-verify-disabled", "tests/tls.test.js", "vulnerability", "config_auth", "high", "A5", "MCP07:2025"),
+            ("mcp-py-insecure-network-bind", "tests/test_bind.py", "config_risk", "config_auth", "medium", "A2", "MCP07:2025"),
+            ("mcp-py-auth-verify-disabled", "tests/test_tls.py", "vulnerability", "config_auth", "high", "A5", "MCP07:2025"),
+        )
+        taint_rules = (
+            ("mcp-py-sql-injection", "tests/test_sql.py", "vulnerability", "C", "high", "MCP05:2025"),
+            ("mcp-js-sql-injection", "tests/sql.spec.ts", "vulnerability", "C", "high", "MCP05:2025"),
+            ("mcp-js-path-traversal", "tests/fs.spec.ts", "vulnerability", "C", "high", "MCP05:2025"),
+            ("mcp-js-sensitive-log-output", "tests/log.test.ts", "semantic_indicator", "other", "medium", "MCP01:2025"),
+            ("mcp-js-token-passthrough", "tests/auth.spec.ts", "vulnerability", "config_auth", "high", "MCP07:2025"),
+        )
+
+        self.assertEqual(
+            _PATTERN_ONLY_TEST_DEMOTABLE_RULES,
+            frozenset(
+                {
+                    "mcp-js-child-process-exec",
+                    "mcp-js-dynamic-code-exec",
+                    "mcp-js-insecure-network-bind",
+                    "mcp-js-auth-verify-disabled",
+                    "mcp-py-insecure-network-bind",
+                    "mcp-py-auth-verify-disabled",
+                }
+            ),
+        )
+        for rule_id, *_ in taint_rules:
+            self.assertNotIn(rule_id, _PATTERN_ONLY_TEST_DEMOTABLE_RULES)
+
+        def make_rule_finding(
+            rule_id: str,
+            path: str,
+            *,
+            kind: str,
+            category: str,
+            severity: str,
+            mcp_surface: str,
+            owasp_id: str,
+            component: str = "unknown",
+            evidence_sources: list[str] | None = None,
+        ) -> Finding:
+            span = SourceSpan(path, 12, 3, 12, 36)
+            return Finding(
+                finding_id=make_finding_id("srv:1", rule_id, span),
+                root_cause_group_id=make_root_cause_group_id("srv:1", component, rule_id, span),
+                server_id="srv:1",
+                component=component,
+                rule_id=rule_id,
+                rule_version="0.5",
+                detector="semgrep_ce",
+                kind=kind,
+                category=category,
+                severity=severity,
+                evidence_strength="traced_or_grounded",
+                confidence=0.85 if severity == "high" else 0.75,
+                mcp_surface=mcp_surface,
+                title=f"Matched {rule_id}",
+                reasoning="Matched Semgrep rule.",
+                remediation="Fix.",
+                owasp_mapping=OwaspMapping(
+                    status="mapped",
+                    primary_id=owasp_id,
+                    predicate_rationale="Rule OWASP mapping.",
+                ),
+                cwe_ids=["CWE-668"],
+                sink_span=span,
+                evidence_sources=evidence_sources if evidence_sources is not None else ["semgrep_ce"],
+                review_status="pending" if severity == "high" else "not_required",
+            )
+
+        # 1. All 4 new pattern-only rules in unreferenced test files ARE demoted while preserving identity/OWASP
+        for rule_id, path, kind, category, severity, surface, owasp_id in new_pattern_rules:
+            with self.subTest(demoted=rule_id):
+                f = make_rule_finding(
+                    rule_id,
+                    path,
+                    kind=kind,
+                    category=category,
+                    severity=severity,
+                    mcp_surface=surface,
+                    owasp_id=owasp_id,
+                )
+                orig_id = f.finding_id
+                orig_owasp = f.owasp_mapping
+                _demote_unreferenced_test_sink_findings([f])
+                self.assertEqual(f.severity, "low")
+                self.assertEqual(f.evidence_strength, "heuristic_only")
+                self.assertEqual(f.confidence, 0.45)
+                self.assertEqual(f.review_status, "not_required")
+                self.assertIn(_TEST_SINK_DEMOTION_LIMITATION, f.limitations)
+                self.assertEqual(f.finding_id, orig_id)
+                self.assertEqual(f.owasp_mapping, orig_owasp)
+
+        # 2. Evasion locks protect the 4 new pattern-only rules when referenced, runtime, or demotion disabled
+        for rule_id, path, kind, category, severity, surface, owasp_id in new_pattern_rules:
+            lock_variants = [
+                ("protected_path", {"protected_paths": {path}}, {}),
+                ("allow_demotion_false", {"allow_demotion": False}, {}),
+                ("pkg_provenance", {}, {"evidence_sources": ["semgrep_ce", "package_json_analyzer"]}),
+                ("launcher_provenance", {}, {"evidence_sources": ["semgrep_ce", "mcp_config_analyzer"]}),
+                ("known_component", {}, {"component": "tool:serve"}),
+                ("runtime_path", {}, {"path_override": "src/server.py" if path.endswith(".py") else "src/server.ts"}),
+            ]
+            for lock_name, kwargs, overrides in lock_variants:
+                with self.subTest(rule=rule_id, lock=lock_name):
+                    target_path = overrides.pop("path_override", path)
+                    locked = make_rule_finding(
+                        rule_id,
+                        target_path,
+                        kind=kind,
+                        category=category,
+                        severity=severity,
+                        mcp_surface=surface,
+                        owasp_id=owasp_id,
+                        **overrides,
+                    )
+                    expected_conf = locked.confidence
+                    expected_review = locked.review_status
+                    _demote_unreferenced_test_sink_findings([locked], **kwargs)
+                    self.assertEqual(locked.severity, severity)
+                    self.assertEqual(locked.evidence_strength, "traced_or_grounded")
+                    self.assertEqual(locked.confidence, expected_conf)
+                    self.assertEqual(locked.review_status, expected_review)
+                    self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, locked.limitations)
+
+        # 3. All 5 taint rules are NEVER demoted even inside unreferenced test files
+        for rule_id, path, kind, category, severity, owasp_id in taint_rules:
+            with self.subTest(taint_never_demoted=rule_id):
+                f = make_rule_finding(
+                    rule_id,
+                    path,
+                    kind=kind,
+                    category=category,
+                    severity=severity,
+                    mcp_surface="A5",
+                    owasp_id=owasp_id,
+                )
+                expected_conf = f.confidence
+                expected_review = f.review_status
+                _demote_unreferenced_test_sink_findings([f])
+                self.assertEqual(f.severity, severity)
+                self.assertEqual(f.evidence_strength, "traced_or_grounded")
+                self.assertEqual(f.confidence, expected_conf)
+                self.assertEqual(f.review_status, expected_review)
+                self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, f.limitations)
+
+    def test_is_profile_source_path_recognizes_claude_settings_and_mcp_configs(self) -> None:
+        from mcp_scanner.scanner import _is_profile_source_path
+
+        for expected_true in (
+            ".claude/settings.json",
+            ".claude/settings.local.json",
+            ".claude\\settings.json",
+            "nested/.claude/settings.local.json",
+            ".vscode/mcp.json",
+            "mcp.json",
+            "package.json",
+            "server.py",
+        ):
+            with self.subTest(profile_path=expected_true):
+                self.assertTrue(_is_profile_source_path(expected_true))
+
+        for expected_false in ("settings.json", "config/settings.json", "docs/README.md"):
+            with self.subTest(non_profile_path=expected_false):
+                self.assertFalse(_is_profile_source_path(expected_false))
+
+    def test_semgrep_adapter_default_owasp_mappings_for_new_and_legacy_rules(self) -> None:
+        import subprocess
+        from mcp_scanner.semgrep_adapter import scan_inventory_with_semgrep
+        from mcp_scanner.source_inventory import SourceFileRecord, SourceInventory
+        from mcp_scanner.taxonomy_mapper import apply_taxonomy_mappings
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            py_rec = SourceFileRecord(
+                rel_path="server.py",
+                abs_path=root / "server.py",
+                language="python",
+                size_bytes=32,
+                sha256="a" * 64,
+                text="def run():\n    pass\n",
+            )
+            js_rec = SourceFileRecord(
+                rel_path="index.ts",
+                abs_path=root / "index.ts",
+                language="typescript",
+                size_bytes=32,
+                sha256="b" * 64,
+                text="export const x = 1;\n",
+            )
+            inv = SourceInventory(
+                root=root.resolve(),
+                input_kind="local_directory",
+                snapshot_sha256="sha256:test",
+                files=[js_rec, py_rec],
+                languages=["python", "typescript"],
+                files_discovered=2,
+            )
+
+            expected_new = {
+                "mcp-py-sql-injection": ("server.py", "ERROR", "C", "vulnerability", "A5", "sql_injection", ["CWE-89"], "MCP05:2025", "Command Injection & Execution", ()),
+                "mcp-py-insecure-network-bind": ("server.py", "WARNING", "config_auth", "config_risk", "A2", "insecure_network_bind", ["CWE-668"], "MCP07:2025", "Insufficient Authentication & Authorization", ("MCP04:2025",)),
+                "mcp-py-auth-verify-disabled": ("server.py", "ERROR", "config_auth", "vulnerability", "A5", "auth_verify_disabled", ["CWE-295", "CWE-347"], "MCP07:2025", "Insufficient Authentication & Authorization", ()),
+                "mcp-js-sql-injection": ("index.ts", "ERROR", "C", "vulnerability", "A5", "sql_injection", ["CWE-89"], "MCP05:2025", "Command Injection & Execution", ()),
+                "mcp-js-path-traversal": ("index.ts", "ERROR", "C", "vulnerability", "A5", "path_traversal", ["CWE-22"], "MCP05:2025", "Command Injection & Execution", ("MCP02:2025",)),
+                "mcp-js-insecure-network-bind": ("index.ts", "WARNING", "config_auth", "config_risk", "A2", "insecure_network_bind", ["CWE-668"], "MCP07:2025", "Insufficient Authentication & Authorization", ("MCP04:2025",)),
+                "mcp-js-auth-verify-disabled": ("index.ts", "ERROR", "config_auth", "vulnerability", "A5", "auth_verify_disabled", ["CWE-295", "CWE-347"], "MCP07:2025", "Insufficient Authentication & Authorization", ()),
+                "mcp-js-sensitive-log-output": ("index.ts", "WARNING", "other", "semantic_indicator", "A5", "sensitive_log_output", ["CWE-532"], "MCP01:2025", "Token Mismanagement & Secret Exposure", ("MCP08:2025",)),
+                "mcp-js-token-passthrough": ("index.ts", "ERROR", "config_auth", "vulnerability", "A5", "token_passthrough", ["CWE-287"], "MCP07:2025", "Insufficient Authentication & Authorization", ()),
+            }
+
+            results = []
+            for idx, (rule_id, (rel_path, sev, *_rest)) in enumerate(expected_new.items(), start=1):
+                results.append(
+                    {
+                        "check_id": rule_id,
+                        "path": rel_path,
+                        "start": {"line": idx, "col": 1},
+                        "end": {"line": idx, "col": 10},
+                        "extra": {"severity": sev, "message": f"Msg {rule_id}"},
+                    }
+                )
+            results.extend(
+                [
+                    {
+                        "check_id": "mcp-shell-input",
+                        "path": "server.py",
+                        "start": {"line": 20, "col": 1},
+                        "end": {"line": 20, "col": 10},
+                        "extra": {"severity": "WARNING", "message": "Shell input"},
+                    },
+                    {
+                        "check_id": "mcp-path-traversal-read",
+                        "path": "server.py",
+                        "start": {"line": 21, "col": 1},
+                        "end": {"line": 21, "col": 10},
+                        "extra": {"severity": "WARNING", "message": "Path traversal"},
+                    },
+                    {
+                        "check_id": "mcp-js-child-process-exec",
+                        "path": "index.ts",
+                        "start": {"line": 22, "col": 1},
+                        "end": {"line": 22, "col": 10},
+                        "extra": {
+                            "severity": "ERROR",
+                            "message": "Child process",
+                            "metadata": {
+                                "category": "C",
+                                "kind": "vulnerability",
+                                "mcp_surface": "A5",
+                                "behavior_class": "command_injection",
+                                "cwe": ["CWE-78"],
+                            },
+                        },
+                    },
+                    {
+                        "check_id": "mcp-js-sensitive-fs-capability",
+                        "path": "index.ts",
+                        "start": {"line": 23, "col": 1},
+                        "end": {"line": 23, "col": 10},
+                        "extra": {
+                            "severity": "INFO",
+                            "message": "Capability",
+                            "metadata": {
+                                "category": "other",
+                                "kind": "capability_info",
+                                "mcp_surface": "A5",
+                                "behavior_class": "sensitive_fs_read_capability",
+                            },
+                        },
+                    },
+                ]
+            )
+
+            def fake_run(cmd, *, cwd, env, stdin, stdout, stderr, timeout, check):
+                payload = {
+                    "version": "1.183.0",
+                    "paths": {"scanned": ["server.py", "index.ts"], "skipped": []},
+                    "errors": [],
+                    "results": results,
+                }
+                stdout.write(json.dumps(payload).encode("utf-8"))
+                stdout.flush()
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                patch("mcp_scanner.semgrep_adapter._resolve_semgrep_executable", return_value="semgrep.exe"),
+                patch("mcp_scanner.semgrep_adapter.subprocess.run", side_effect=fake_run),
+            ):
+                sg_res = scan_inventory_with_semgrep(
+                    inv,
+                    [PY_RULES, JS_TS_RULES],
+                    server_id="srv:owasp",
+                )
+
+        self.assertEqual(sg_res.status, "complete", sg_res.diagnostics)
+        by_rule = {f.rule_id: f for f in sg_res.findings}
+        self.assertEqual(len(by_rule), len(expected_new) + 4)
+
+        for rule_id, (_p, _sev, cat, kind, surf, bclass, cwes, oid, oname, osec) in expected_new.items():
+            with self.subTest(new_rule=rule_id):
+                f = by_rule[rule_id]
+                self.assertEqual(f.category, cat)
+                self.assertEqual(f.kind, kind)
+                self.assertEqual(f.mcp_surface, surf)
+                self.assertEqual(sg_res.behavior_classes[f.finding_id], bclass)
+                self.assertEqual(f.cwe_ids, cwes)
+                self.assertTrue(f.remediation)
+                self.assertEqual(f.owasp_mapping.status, "mapped")
+                self.assertEqual(f.owasp_mapping.primary_id, oid)
+                self.assertEqual(f.owasp_mapping.primary_name, oname)
+                self.assertEqual(f.owasp_mapping.secondary_ids, osec)
+                self.assertTrue(f.owasp_mapping.predicate_rationale)
+
+        # Legacy rules retain pre-taxonomy status
+        for legacy_id in ("mcp-shell-input", "mcp-path-traversal-read", "mcp-js-child-process-exec"):
+            self.assertEqual(by_rule[legacy_id].owasp_mapping.status, "pending_review")
+            self.assertIsNone(by_rule[legacy_id].owasp_mapping.primary_id)
+        self.assertEqual(by_rule["mcp-js-sensitive-fs-capability"].owasp_mapping.status, "not_applicable")
+
+        # Post-taxonomy_mapper keeps new OWASP mappings untouched and populates legacy ones
+        enriched = {f.rule_id: f for f in apply_taxonomy_mappings(sg_res.findings, frameworks=())}
+        for rule_id, (_p, _sev, _cat, _kind, _surf, _bclass, _cwes, oid, oname, osec) in expected_new.items():
+            self.assertEqual(enriched[rule_id].owasp_mapping.status, "mapped")
+            self.assertEqual(enriched[rule_id].owasp_mapping.primary_id, oid)
+            self.assertEqual(enriched[rule_id].owasp_mapping.primary_name, oname)
+            self.assertEqual(enriched[rule_id].owasp_mapping.secondary_ids, osec)
+            self.assertEqual(enriched[rule_id].mitre_atlas_mapping.status, "pending_review")
+        self.assertEqual(enriched["mcp-shell-input"].owasp_mapping.primary_id, "MCP05:2025")
+        self.assertEqual(enriched["mcp-js-child-process-exec"].owasp_mapping.primary_id, "MCP05:2025")
+        self.assertEqual(enriched["mcp-js-sensitive-fs-capability"].owasp_mapping.status, "not_applicable")
+
 
 @unittest.skipUnless(SEMGREP, "set MCP_SCANNER_TEST_SEMGREP to run real Semgrep pipeline tests")
 class RealSemgrepPipelineTests(unittest.TestCase):
