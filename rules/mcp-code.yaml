@@ -260,3 +260,418 @@ rules:
               - pattern: open($FILE, ..., mode="r", ...)
               - pattern: open($FILE, ..., mode="rb", ...)
           - focus-metavariable: $FILE
+
+  - id: mcp-py-sql-injection
+    languages: [python]
+    severity: ERROR
+    message: "MCP tool input is formatted into a SQL query string and reaches a database execution sink. Use parameterized queries with bound placeholders instead of string interpolation."
+    metadata:
+      category: C
+      kind: vulnerability
+      mcp_surface: A5
+      behavior_class: sql_injection
+      cwe:
+        - CWE-89
+    mode: taint
+    pattern-sources:
+      # 1. MCP tool / call_tool / resource / prompt handler parameters -> TOOL_INPUT
+      # Note: in Semgrep Python, `def` matches both `def` and `async def`.
+      - label: TOOL_INPUT
+        patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  @$SRV.tool(...)
+                  def $TOOL(..., $INPUT, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.tool(...)
+                  def $TOOL(..., $INPUT: $T, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.tool(...)
+                  def $TOOL(..., $INPUT = $D, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.tool(...)
+                  def $TOOL(..., $INPUT: $T = $D, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.tool
+                  def $TOOL(..., $INPUT, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.tool
+                  def $TOOL(..., $INPUT: $T, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.tool
+                  def $TOOL(..., $INPUT = $D, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.tool
+                  def $TOOL(..., $INPUT: $T = $D, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.call_tool(...)
+                  def $TOOL(..., $INPUT, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.call_tool(...)
+                  def $TOOL(..., $INPUT: $T, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.call_tool(...)
+                  def $TOOL(..., $INPUT = $D, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.call_tool(...)
+                  def $TOOL(..., $INPUT: $T = $D, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.call_tool
+                  def $TOOL(..., $INPUT, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.call_tool
+                  def $TOOL(..., $INPUT: $T, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.resource(...)
+                  def $TOOL(..., $INPUT, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.resource(...)
+                  def $TOOL(..., $INPUT: $T, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.resource(...)
+                  def $TOOL(..., $INPUT = $D, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.resource(...)
+                  def $TOOL(..., $INPUT: $T = $D, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.prompt(...)
+                  def $TOOL(..., $INPUT, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.prompt(...)
+                  def $TOOL(..., $INPUT: $T, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.prompt(...)
+                  def $TOOL(..., $INPUT = $D, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.prompt(...)
+                  def $TOOL(..., $INPUT: $T = $D, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.prompt
+                  def $TOOL(..., $INPUT, ...):
+                      ...
+              - pattern-inside: |
+                  @$SRV.prompt
+                  def $TOOL(..., $INPUT: $T, ...):
+                      ...
+          - focus-metavariable: $INPUT
+
+      # 2a. SQL string literal (tracks variable-held SQL templates for later + / += / % / .format)
+      - label: SQL_LITERAL
+        patterns:
+          - pattern: $STR
+          - metavariable-regex:
+              metavariable: $STR
+              regex: '(?is)^[rbu]*[''"]{1,3}(?:[\s\S]*[\s;(])?(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|WITH|UNION)\s+'
+
+      # 2b. TOOL_INPUT interpolated into an f-string (including raw/multiline/implicit concat) with SQL verb -> SQL_QUERY
+      - label: SQL_QUERY
+        requires: TOOL_INPUT
+        patterns:
+          - pattern: $FSTR
+          - pattern-not: ($X, ...)
+          - pattern-not: '[...]'
+          - pattern-not: '{...}'
+          - pattern-not: $FN(...)
+          - metavariable-regex:
+              metavariable: $FSTR
+              regex: '(?is)^(?:\(\s*)?[rbu]*f?[rbu]*[''"]{1,3}(?:[\s\S]*[\s;(])?(?:SELECT|INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|WITH|UNION)\s+'
+
+      # 2c. TOOL_INPUT concatenated / formatted with a SQL literal via +, %, .format() -> SQL_QUERY
+      - label: SQL_QUERY
+        requires: TOOL_INPUT and SQL_LITERAL
+        pattern-either:
+          - pattern: $A + $B
+          - pattern: $A % $B
+          - pattern: $A.format(...)
+
+      # 2d. Variable mutated via augmented assignment `$A += $B` combining SQL_LITERAL and TOOL_INPUT -> SQL_QUERY
+      - label: SQL_QUERY
+        requires: TOOL_INPUT and SQL_LITERAL
+        patterns:
+          - pattern-inside: |
+              $A += $B
+              ...
+          - pattern: $A
+
+    pattern-sinks:
+      - requires: SQL_QUERY
+        patterns:
+          - pattern-either:
+              - pattern: $DB.execute($Q, ...)
+              - pattern: $DB.executemany($Q, ...)
+              - pattern: $DB.executescript($Q)
+              - pattern: sqlalchemy.text($Q)
+              - pattern: text($Q)
+          - focus-metavariable: $Q
+
+  - id: mcp-py-insecure-network-bind
+    languages: [python]
+    severity: WARNING
+    message: "MCP server binds to an all-interfaces address (0.0.0.0 / ::) or configures permissive wildcard CORS (*). Bind loopback (127.0.0.1) and restrict CORS origins."
+    metadata:
+      category: config_auth
+      kind: config_risk
+      mcp_surface: A2
+      behavior_class: insecure_network_bind
+      cwe:
+        - CWE-668
+    patterns:
+      # Anti-FP guard: require an MCP or FastMCP import in the file so unrelated web apps never match.
+      - pattern-either:
+          - pattern-inside: |
+              import mcp
+              ...
+          - pattern-inside: |
+              import mcp.$A
+              ...
+          - pattern-inside: |
+              import mcp.$A.$B
+              ...
+          - pattern-inside: |
+              import mcp.$A.$B.$C
+              ...
+          - pattern-inside: |
+              import mcp.$A.$B.$C.$D
+              ...
+          - pattern-inside: |
+              import fastmcp
+              ...
+          - pattern-inside: |
+              import fastmcp.$A
+              ...
+          - pattern-inside: |
+              import fastmcp.$A.$B
+              ...
+          - pattern-inside: |
+              import fastmcp.$A.$B.$C
+              ...
+          - pattern-inside: |
+              from mcp import $X
+              ...
+          - pattern-inside: |
+              from mcp.$A import $X
+              ...
+          - pattern-inside: |
+              from mcp.$A.$B import $X
+              ...
+          - pattern-inside: |
+              from mcp.$A.$B.$C import $X
+              ...
+          - pattern-inside: |
+              from mcp.$A.$B.$C.$D import $X
+              ...
+          - pattern-inside: |
+              from fastmcp import $X
+              ...
+          - pattern-inside: |
+              from fastmcp.$A import $X
+              ...
+          - pattern-inside: |
+              from fastmcp.$A.$B import $X
+              ...
+          - pattern-inside: |
+              from fastmcp.$A.$B.$C import $X
+              ...
+          - pattern-inside: |
+              try:
+                  ...
+                  import mcp
+                  ...
+              except ...:
+                  ...
+              ...
+          - pattern-inside: |
+              try:
+                  ...
+                  import fastmcp
+                  ...
+              except ...:
+                  ...
+              ...
+          - pattern-inside: |
+              try:
+                  ...
+                  from mcp.$A import $X
+                  ...
+              except ...:
+                  ...
+              ...
+          - pattern-inside: |
+              try:
+                  ...
+                  from mcp.$A.$B import $X
+                  ...
+              except ...:
+                  ...
+              ...
+          - pattern-inside: |
+              try:
+                  ...
+                  from fastmcp import $X
+                  ...
+              except ...:
+                  ...
+              ...
+          - pattern-inside: |
+              try:
+                  ...
+              except ...:
+                  ...
+                  from mcp.$A import $X
+                  ...
+              ...
+          - pattern-inside: |
+              try:
+                  ...
+              except ...:
+                  ...
+                  from mcp.$A.$B import $X
+                  ...
+              ...
+          - pattern-inside: |
+              try:
+                  ...
+              except ...:
+                  ...
+                  from fastmcp import $X
+                  ...
+              ...
+      - pattern-either:
+          # Wildcard host bindings (never match 127.0.0.1 / localhost / ::1)
+          - pattern: FastMCP(..., host="0.0.0.0", ...)
+          - pattern: FastMCP(..., host="::", ...)
+          - pattern: $MOD.FastMCP(..., host="0.0.0.0", ...)
+          - pattern: $MOD.FastMCP(..., host="::", ...)
+          - pattern: uvicorn.run(..., host="0.0.0.0", ...)
+          - pattern: uvicorn.run(..., host="::", ...)
+          - pattern: uvicorn.Config(..., host="0.0.0.0", ...)
+          - pattern: uvicorn.Config(..., host="::", ...)
+          - pattern: $APP.run(..., host="0.0.0.0", ...)
+          - pattern: $APP.run(..., host="::", ...)
+          - pattern: $APP.settings.host = "0.0.0.0"
+          - pattern: $APP.settings.host = "::"
+          - patterns:
+              - pattern-inside: |
+                  from uvicorn import run
+                  ...
+              - pattern-either:
+                  - pattern: run(..., host="0.0.0.0", ...)
+                  - pattern: run(..., host="::", ...)
+          # Permissive wildcard CORS origin configurations
+          - pattern: CORSMiddleware(..., allow_origins=[..., "*", ...], ...)
+          - pattern: CORSMiddleware(..., allow_origins=(..., "*", ...), ...)
+          - pattern: CORSMiddleware(..., allow_origins="*", ...)
+          - pattern: $MOD.CORSMiddleware(..., allow_origins=[..., "*", ...], ...)
+          - pattern: $MOD.CORSMiddleware(..., allow_origins=(..., "*", ...), ...)
+          - pattern: $MOD.CORSMiddleware(..., allow_origins="*", ...)
+          - pattern: $APP.add_middleware(CORSMiddleware, ..., allow_origins=[..., "*", ...], ...)
+          - pattern: $APP.add_middleware(CORSMiddleware, ..., allow_origins=(..., "*", ...), ...)
+          - pattern: $APP.add_middleware(CORSMiddleware, ..., allow_origins="*", ...)
+          - pattern: $FN(..., allow_origins=[..., "*", ...], ...)
+          - pattern: $FN(..., allow_origins=(..., "*", ...), ...)
+          - pattern: $FN(..., allow_origins="*", ...)
+          - pattern: $OBJ.$M(..., allow_origins=[..., "*", ...], ...)
+          - pattern: $OBJ.$M(..., allow_origins=(..., "*", ...), ...)
+          - pattern: $OBJ.$M(..., allow_origins="*", ...)
+          - patterns:
+              - pattern-either:
+                  - pattern-inside: |
+                      $ORIGINS = [..., "*", ...]
+                      ...
+                  - pattern-inside: |
+                      $ORIGINS = (..., "*", ...)
+                      ...
+              - pattern-not-inside: |
+                  $ORIGINS = [..., "*", ...]
+                  ...
+                  $ORIGINS = $REASSIGN
+                  ...
+              - pattern-not-inside: |
+                  $ORIGINS = (..., "*", ...)
+                  ...
+                  $ORIGINS = $REASSIGN
+                  ...
+              - pattern-either:
+                  - pattern: CORSMiddleware(..., allow_origins=$ORIGINS, ...)
+                  - pattern: $MOD.CORSMiddleware(..., allow_origins=$ORIGINS, ...)
+                  - pattern: $APP.add_middleware($MW, ..., allow_origins=$ORIGINS, ...)
+                  - pattern: Middleware($MW, ..., allow_origins=$ORIGINS, ...)
+
+
+  - id: mcp-py-auth-verify-disabled
+    languages: [python]
+    severity: ERROR
+    message: "TLS certificate or JWT signature verification is explicitly disabled (verify=False, ssl=False, or verify_signature=False). Enforce strict verification in production."
+    metadata:
+      category: config_auth
+      kind: vulnerability
+      mcp_surface: A5
+      behavior_class: auth_verify_disabled
+      cwe:
+        - CWE-295
+        - CWE-347
+    pattern-either:
+      # requests / httpx module-level calls and clients (verify=False)
+      - pattern: requests.$M(..., verify=False, ...)
+      - pattern: requests.Session().$M(..., verify=False, ...)
+      - pattern: httpx.$M(..., verify=False, ...)
+      - pattern: httpx.Client(..., verify=False, ...)
+      - pattern: httpx.AsyncClient(..., verify=False, ...)
+      # Session-style objects: only well-known HTTP verbs, so unrelated APIs never match.
+      - patterns:
+          - pattern: $S.$M(..., verify=False, ...)
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(get|post|put|patch|delete|head|options|request|stream|send)$
+      # requests.Session attribute assignment (only for variables bound to requests.Session()).
+      - patterns:
+          - pattern-inside: |
+              $S = requests.Session()
+              ...
+          - pattern: $S.verify = False
+      - patterns:
+          - pattern-inside: |
+              $S = requests.sessions.Session()
+              ...
+          - pattern: $S.verify = False
+      # aiohttp
+      - pattern: aiohttp.TCPConnector(..., ssl=False, ...)
+      - pattern: aiohttp.$M(..., ssl=False, ...)
+      - patterns:
+          - pattern: $SESSION.$M(..., ssl=False, ...)
+          - metavariable-regex:
+              metavariable: $M
+              regex: ^(get|post|put|patch|delete|head|options|request|ws_connect)$
+      # stdlib ssl
+      - pattern: ssl._create_unverified_context(...)
+      - pattern: ssl._create_default_https_context = ssl._create_unverified_context
+      - pattern: $CTX.check_hostname = False
+      - pattern: $CTX.verify_mode = ssl.CERT_NONE
+      # PyJWT / python-jose style signature bypass
+      - pattern: 'jwt.decode(..., options={..., "verify_signature": False, ...}, ...)'
+      - pattern: jwt.decode(..., verify=False, ...)
+      - pattern: 'jwt.decode_complete(..., options={..., "verify_signature": False, ...}, ...)'
+      - pattern: 'jwt.api_jwt.decode(..., options={..., "verify_signature": False, ...}, ...)'
+      - pattern: 'jwt.PyJWT().decode(..., options={..., "verify_signature": False, ...}, ...)'
