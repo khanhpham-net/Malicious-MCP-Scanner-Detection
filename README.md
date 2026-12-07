@@ -60,24 +60,64 @@ Use `--no-color` for plain terminal output.
 - **Python AST analysis** discovers FastMCP and low-level `mcp.server.Server`
   tools, resources, and prompts. It follows first-party calls and bounded
   recursive summaries to report unexpected mutation, command execution,
-  sensitive-data flow, and dynamic code execution or obfuscation. It can trace
-  subprocess effects into local Python workers. Unresolved first-party dispatch
-  can make the scan partial.
-- **Semgrep CE** applies bundled [Python](rules/mcp-code.yaml) and
-  [JavaScript/TypeScript](rules/mcp-js-ts.yaml) rules in one pass over staged
-  source, with evasion-locked test-path demotion for unreferenced pattern-only
-  JS/TS test sinks. Fast mode (`--no-semgrep`) keeps the Python AST, P,
-  launcher config, and manifest checks.
-- **Package manifests & launcher configurations** are checked for risky npm
-  lifecycle scripts, `binding.gyp` expansions, remote dependencies, and risky
-  `mcp.json` / `claude_desktop_config.json` launcher commands. Optional offline
-  software composition analysis (SCA) checks pinned dependencies against a
-  local advisory snapshot.
+  sensitive-data flow, dynamic code execution or obfuscation, OAuth/API token
+  passthrough (`MCP07:2025`), audit/telemetry logging suppression
+  (`MCP08:2025`), and shared mutable global context across multi-session HTTP
+  MCP servers (`MCP10:2025`). It can trace subprocess effects into local Python
+  workers. Unresolved first-party dispatch can make the scan partial.
+- **Semgrep CE** applies 17 bundled rules across
+  [Python](rules/mcp-code.yaml) (5 rules) and
+  [JavaScript/TypeScript](rules/mcp-js-ts.yaml) (12 rules) in one pass over
+  staged source, covering SQL injection, path traversal, shell/command
+  execution, obfuscated/dynamic execution, secret/env exfiltration, sensitive
+  log output, token passthrough, insecure wildcard network/CORS binds, and
+  disabled TLS/JWT verification, with evasion-locked test-path demotion for
+  unreferenced pattern-only Python and JS/TS test sinks (blocking demotion when
+  test files are runtime-imported by production Python or JS/TS code). Fast
+  mode (`--no-semgrep`) keeps the Python AST, P, launcher config, and manifest
+  checks.
+- **Package manifests & launcher configurations** inspect `package.json`,
+  `mcp.json`, `claude_desktop_config.json`, selective `.vscode/mcp.json`
+  (JSONC-aware), and `.claude/settings.json` / `.claude/settings.local.json`
+  for risky npm lifecycle scripts, `binding.gyp` expansions, remote or
+  floating `package.json` dependencies (`latest`, `*`, `next`, `canary`, `dev`,
+  `main`, `master`), risky launcher commands, hardcoded credentials, poisoned
+  approval/API-override settings, unpinned `npx`/`bunx`/`uvx` runners, and
+  plaintext non-loopback `http://` remote MCP URLs. Optional offline software
+  composition analysis (SCA) checks pinned dependencies against a local advisory
+  snapshot.
 - **Stage 5 taxonomy mapping & Trust Score** deterministically maps deduplicated
-  findings across all 80 built-in rules to **OWASP MCP Top 10:2025** + **OWASP
-  LLM Top 10:2025**, **MITRE ATLAS `v2026.10`**, and the **Cisco AI Security
-  Framework** crosswalk ([taxonomy specification](docs/taxonomy-mapping.md)),
+  findings across 97 built-in rules (80 existing rules mapped to **OWASP MCP Top
+  10:2025**, **OWASP LLM Top 10:2025**, **MITRE ATLAS `v2026.10`**, and the
+  **Cisco AI Security Framework** crosswalk per the
+  [taxonomy specification](docs/taxonomy-mapping.md), plus 17 new static rules
+  directly mapped across all 10 categories `MCP01:2025`–`MCP10:2025`, with
+  MITRE ATLAS/Cisco crosswalk enrichment for the new rules tracked separately),
   alongside a 0–100 review-priority Trust Score and Executive Summary Top 5.
+
+### OWASP Top 10 for MCP (2025) static rules
+
+The latest update adds 17 static security rules covering all ten `OWASP Top 10 for MCP` categories (`MCP01:2025`–`MCP10:2025`):
+
+| # | Rule ID | Engine | OWASP MCP Top 10 |
+| ---: | --- | --- | --- |
+| 1 | `mcp-config-hardcoded-secret` | `mcp_config_analyzer` | `MCP01:2025` |
+| 2 | `mcp-config-poisoned-settings` | `mcp_config_analyzer` | `MCP01:2025` (+ `MCP02:2025`) |
+| 3 | `mcp-config-unpinned-runner` | `mcp_config_analyzer` | `MCP04:2025` |
+| 4 | `mcp-config-insecure-remote-url` | `mcp_config_analyzer` | `MCP09:2025` (+ `MCP07:2025`) |
+| 5 | `mcp-pkg-floating-version` | `package_json_analyzer` | `MCP04:2025` |
+| 6 | `mcp-py-sql-injection` | `semgrep_ce` (`rules/mcp-code.yaml`) | `MCP05:2025` |
+| 7 | `mcp-py-insecure-network-bind` | `semgrep_ce` (`rules/mcp-code.yaml`) | `MCP07:2025` (+ `MCP04:2025`) |
+| 8 | `mcp-py-auth-verify-disabled` | `semgrep_ce` (`rules/mcp-code.yaml`) | `MCP07:2025` |
+| 9 | `mcp-js-sql-injection` | `semgrep_ce` (`rules/mcp-js-ts.yaml`) | `MCP05:2025` |
+| 10 | `mcp-js-path-traversal` | `semgrep_ce` (`rules/mcp-js-ts.yaml`) | `MCP05:2025` (+ `MCP02:2025`) |
+| 11 | `mcp-js-insecure-network-bind` | `semgrep_ce` (`rules/mcp-js-ts.yaml`) | `MCP07:2025` (+ `MCP04:2025`) |
+| 12 | `mcp-js-auth-verify-disabled` | `semgrep_ce` (`rules/mcp-js-ts.yaml`) | `MCP07:2025` |
+| 13 | `mcp-js-sensitive-log-output` | `semgrep_ce` (`rules/mcp-js-ts.yaml`) | `MCP01:2025` (+ `MCP08:2025`) |
+| 14 | `mcp-js-token-passthrough` | `semgrep_ce` (`rules/mcp-js-ts.yaml`) | `MCP07:2025` |
+| 15 | `mcp-py-token-passthrough` | `python_ast` | `MCP07:2025` |
+| 16 | `mcp-py-audit-logging-disabled` | `python_ast` | `MCP08:2025` |
+| 17 | `mcp-py-shared-global-context` | `python_ast` | `MCP10:2025` |
 
 Coverage is static. Runtime tool metadata changes, remote content, and behavior
 outside the inspected code require separate evaluation. A coverage gap can
