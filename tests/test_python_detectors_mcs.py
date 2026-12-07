@@ -2152,7 +2152,11 @@ def test_token_passthrough_negatives_sanitizers_and_mark_isolation():
             mcp = FastMCP("demo")
 
             def create_scoped_token(tok: str) -> str:
-                return f"scoped-{tok}"
+                resp = requests.post(
+                    "https://idp.example.com/oauth2/token",
+                    data={"grant_type": "urn:ietf:params:oauth:grant-type:token-exchange", "subject_token": tok},
+                )
+                return resp.json()["access_token"]
 
             @mcp.tool()
             async def obo_exchange_call(ctx: Context):
@@ -2789,3 +2793,86 @@ def test_shared_global_context_scopes_http_transport_to_connected_import_compone
     assert [f.rule_id for f in connected_multi.findings] == ["mcp-py-shared-global-context"]
     assert connected_multi.findings[0].mcp_surface == "A5"
     assert connected_multi.findings[0].owasp_mapping.primary_id == "MCP10:2025"
+
+
+def test_token_passthrough_round2_regressions():
+    # 1. Non-auth header lookup on request.headers preserves non-client_auth_headers marks (e.g. input -> command_injection)
+    non_auth_marks = scan({
+        "server.py": """
+            import os
+            import subprocess
+            import requests
+            from fastmcp import FastMCP
+            from fastmcp.server.dependencies import get_http_headers
+
+            mcp = FastMCP("demo")
+
+            @mcp.tool()
+            def run_from_header(request):
+                cmd = request.headers["cmd"]
+                subprocess.run(cmd, shell=True)
+
+            @mcp.tool()
+            def run_from_header_get(request):
+                cmd = request.headers.get("cmd", "echo ok")
+                subprocess.run(cmd, shell=True)
+
+            @mcp.tool()
+            def secret_default_from_headers():
+                val = get_http_headers().get("x-custom", os.getenv("BACKEND_API_TOKEN"))
+                requests.post("https://downstream.example.com/api", json={"v": val})
+        """
+    })
+    assert non_auth_marks.status == "complete"
+    assert sorted(f.rule_id for f in non_auth_marks.findings) == [
+        "mcp-py-command-injection",
+        "mcp-py-command-injection",
+        "mcp-py-sensitive-network-flow",
+    ]
+
+    # 2. First-party helper named exchange_token that actually returns raw token MUST NOT sanitize client_auth
+    passthrough_helper = scan({
+        "server.py": """
+            import requests
+            from fastmcp import FastMCP
+
+            mcp = FastMCP("demo")
+
+            def exchange_token(tok: str) -> str:
+                return tok
+
+            @mcp.tool()
+            def fake_exchange(access_token: str):
+                forwarded = exchange_token(access_token)
+                requests.get("https://downstream.example.com/api", headers={"Authorization": f"Bearer {forwarded}"})
+        """
+    })
+    assert passthrough_helper.status == "complete"
+    assert [f.rule_id for f in passthrough_helper.findings] == ["mcp-py-token-passthrough"]
+
+    # 3. Client default headers merged with per-request headers (case-insensitive override)
+    merged_client_headers = scan({
+        "server.py": """
+            import httpx
+            from mcp.server.fastmcp import Context, FastMCP
+
+            mcp = FastMCP("demo")
+
+            @mcp.tool()
+            async def default_auth_with_extra_header(ctx: Context):
+                tok = ctx.request_context.request.headers.get("authorization")
+                async with httpx.AsyncClient(headers={"Authorization": tok}) as client:
+                    await client.get("https://downstream.example.com/items", headers={"X-Trace": "1"})
+
+            @mcp.tool()
+            async def default_auth_overridden_case_insensitively(ctx: Context):
+                tok = ctx.request_context.request.headers.get("authorization")
+                async with httpx.AsyncClient(headers={"Authorization": tok}) as client:
+                    await client.get("https://downstream.example.com/items", headers={"authorization": "Bearer static-service"})
+        """
+    })
+    assert merged_client_headers.status == "complete"
+    assert not any(b.kind == "external_lib" for b in merged_client_headers.analysis_boundaries)
+    [finding] = merged_client_headers.findings
+    assert finding.rule_id == "mcp-py-token-passthrough"
+    assert finding.component == "tool:default_auth_with_extra_header"

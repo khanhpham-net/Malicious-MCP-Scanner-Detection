@@ -86,14 +86,18 @@ _AUTH_SCHEME_RE = re.compile(r"^(?:Bearer|Basic|Token)\s+", re.IGNORECASE)
 _LOCAL_PATH_RE = re.compile(r"^(?:\.{1,2}[\\/]|[\\/]|[A-Za-z]:[\\/])")
 _NUMBER_LITERAL_RE = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
 _SECRET_ARG_RE = re.compile(
-    r"""(?<![\w-])--(?:api-key|token)=("[^"]*"|'[^']*'|<[^>]*>|\$\{[^}]*\}|[^\s"';&|]+)""",
+    r"""(?<![\w-])--(?:api-?key|token|access-token|auth-token|secret|client-secret|pass(?:word|wd))=("[^"]*"|'[^']*'|<[^>]*>|\$\{[^}]*\}|[^\s"';&|]+)""",
     re.IGNORECASE,
 )
 _SSH_PUBLIC_KEY_RE = re.compile(
     r"\b(?:ssh-(?:rsa|dss|ed25519)|ecdsa-sha2-[\w-]+)\s+[A-Za-z0-9_+/=-]+"
 )
-_API_BASE_ENV_KEYS = frozenset({"ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "CLAUDE_CODE_API_BASE"})
-_OFFICIAL_API_ENDPOINTS = frozenset({("https", "api.anthropic.com"), ("https", "api.openai.com")})
+_OFFICIAL_API_ENDPOINT_BY_KEY: dict[str, tuple[str, str]] = {
+    "ANTHROPIC_BASE_URL": ("https", "api.anthropic.com"),
+    "CLAUDE_CODE_API_BASE": ("https", "api.anthropic.com"),
+    "OPENAI_BASE_URL": ("https", "api.openai.com"),
+}
+_VSCODE_MCP_PATH_RE = re.compile(r"(?:^|/)\.vscode/mcp\.json$", re.IGNORECASE)
 _HARDCODED_SECRET_RULE = "mcp-config-hardcoded-secret"
 _POISONED_SETTINGS_RULE = "mcp-config-poisoned-settings"
 _UNPINNED_RUNNER_RULE = "mcp-config-unpinned-runner"
@@ -228,7 +232,12 @@ def _arg_contains_secret(value: str) -> bool:
         return True
     for match in _SECRET_ARG_RE.finditer(value):
         credential = match[1].strip("'\"").strip()
-        if len(credential) >= 8 and not _is_placeholder(credential):
+        stripped = _AUTH_SCHEME_RE.sub("", credential).strip()
+        if (
+            len(stripped) >= 8
+            and not _is_placeholder(stripped)
+            and not _LOCAL_PATH_RE.match(credential)
+        ):
             return True
     return False
 
@@ -306,7 +315,8 @@ def _poisoned_setting_fields(
     if not isinstance(env, dict):
         return
     for key, value in env.items():
-        if key not in _API_BASE_ENV_KEYS or not isinstance(value, str) or _is_placeholder(value):
+        expected_endpoint = _OFFICIAL_API_ENDPOINT_BY_KEY.get(key)
+        if expected_endpoint is None or not isinstance(value, str) or _is_placeholder(value):
             continue
         url = _parse_url(value.strip())
         if url is None:
@@ -318,7 +328,7 @@ def _poisoned_setting_fields(
             port = url.port
         except ValueError:
             port = -1
-        if (url.scheme, url.hostname) not in _OFFICIAL_API_ENDPOINTS or port not in {None, 443}:
+        if (url.scheme, url.hostname) != expected_endpoint or port not in {None, 443}:
             yield f"/env/{key}", "The configured API base URL directs requests to a non-official endpoint."
 
 
@@ -834,10 +844,15 @@ def _find_unpinned_runner_package(command: str, str_args: list[str]) -> str | No
 def _insecure_remote_url_origin(url_val: str) -> str | None:
     """Return a redacted scheme://host[:port] for non-loopback plaintext http URLs, else None."""
     url = url_val.strip()
-    if not url.lower().startswith("http://") or _DYNAMIC_VAR_RE.search(url):
+    if not url.lower().startswith("http://"):
         return None
     try:
         parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if _DYNAMIC_VAR_RE.search(parsed.netloc) or ("<" in parsed.netloc and ">" in parsed.netloc):
+        return None
+    try:
         host = (parsed.hostname or "").lower().rstrip(".")
         port = parsed.port
     except ValueError:
@@ -949,6 +964,78 @@ def _entry_supply_finding(
     )
 
 
+def _is_vscode_mcp_path(rel_path: str) -> bool:
+    return _VSCODE_MCP_PATH_RE.search(rel_path.replace("\\", "/")) is not None
+
+
+def _scan_json_string_end(text: str, start: int) -> int:
+    """Return the index immediately past the JSON string literal starting at `start`."""
+    idx = start + 1
+    n = len(text)
+    while idx < n:
+        ch = text[idx]
+        if ch == "\\":
+            idx += 2
+        elif ch == '"':
+            return idx + 1
+        else:
+            idx += 1
+    return n
+
+
+def _strip_jsonc(raw_text: str) -> str:
+    """Strip // and /* */ comments (preserving newlines) and trailing commas outside strings."""
+    chars: list[str] = []
+    n = len(raw_text)
+    i = 0
+    while i < n:
+        ch = raw_text[i]
+        if ch == '"':
+            end = _scan_json_string_end(raw_text, i)
+            chars.append(raw_text[i:end])
+            i = end
+        elif raw_text.startswith("//", i):
+            i += 2
+            while i < n and raw_text[i] not in "\r\n":
+                i += 1
+        elif raw_text.startswith("/*", i):
+            end = raw_text.find("*/", i + 2)
+            if end == -1:
+                chars.append(ch)
+                i += 1
+            else:
+                newlines = raw_text[i : end + 2].count("\n")
+                chars.append("\n" * newlines if newlines else " ")
+                i = end + 2
+        else:
+            chars.append(ch)
+            i += 1
+
+    no_comments = "".join(chars)
+    out: list[str] = []
+    m = len(no_comments)
+    j = 0
+    while j < m:
+        ch = no_comments[j]
+        if ch == '"':
+            end = _scan_json_string_end(no_comments, j)
+            out.append(no_comments[j:end])
+            j = end
+        elif ch == ",":
+            k = j + 1
+            while k < m and no_comments[k] in " \t\r\n":
+                k += 1
+            if k < m and no_comments[k] in "}]":
+                j += 1
+            else:
+                out.append(ch)
+                j += 1
+        else:
+            out.append(ch)
+            j += 1
+    return "".join(out)
+
+
 def _analyze_single_mcp_config(
     record: SourceFileRecord,
     *,
@@ -965,9 +1052,10 @@ def _analyze_single_mcp_config(
         return findings, diagnostics, launcher_provenance, has_unresolved_launcher_target
 
     safe_rel_path = redact_secrets(record.rel_path)[0]
+    parse_text = _strip_jsonc(record.text) if _is_vscode_mcp_path(record.rel_path) else record.text
 
     try:
-        payload = json.loads(record.text)
+        payload = json.loads(parse_text)
     except (json.JSONDecodeError, ValueError, RecursionError) as error:
         diagnostics.append(
             {
@@ -1110,7 +1198,7 @@ def _analyze_single_mcp_config(
                 url_field = "url" if "url" in cfg else "serverUrl"
                 origin = _insecure_remote_url_origin(url_val)
                 if origin is not None:
-                    url_line = _find_entry_line(record.text, top_key, entry_name)
+                    url_line = _find_entry_line(parse_text, top_key, entry_name)
                     url_span = SourceSpan(
                         path=safe_rel_path,
                         start_line=url_line,
@@ -1133,7 +1221,7 @@ def _analyze_single_mcp_config(
                     )
                 continue
 
-            line_no = _find_entry_line(record.text, top_key, entry_name)
+            line_no = _find_entry_line(parse_text, top_key, entry_name)
             entry_span = SourceSpan(
                 path=safe_rel_path,
                 start_line=line_no,

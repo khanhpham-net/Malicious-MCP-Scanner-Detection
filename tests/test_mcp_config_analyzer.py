@@ -861,3 +861,142 @@ class McpConfigAnalyzerTests(unittest.TestCase):
         )
         for raw_secret in (key_tok, pkg_tok, file_tok, "LiteralEnvSecret99"):
             self.assertNotIn(raw_secret, combined_json)
+
+    def test_vscode_mcp_jsonc_support_and_strict_json_elsewhere(self) -> None:
+        vscode_jsonc = """{
+  // Line comment before servers
+  "servers": {
+    /* Multi-line comment
+       preserving line numbers
+       with "unpinned": { "fake": 1 } */
+    "remote-unpinned": {
+      "command": "npx", // trailing comment
+      "args": ["-y", "mcp-server", "//keep/*", "/*keep,]",],
+    },
+    "remote-http": {
+      "url": "http://api.example.com/v1/${TENANT_ID}", // keep string & dynamic path
+    },
+  },
+}
+"""
+        res = analyze_mcp_config_files(
+            _virtual_inventory(".vscode/mcp.json", vscode_jsonc),
+            server_id="cfg:vscode-jsonc",
+        )
+        self.assertEqual(res.status, "complete")
+        self.assertEqual(res.diagnostics, [])
+        by_rule = {f.rule_id: f for f in res.findings}
+        self.assertEqual(
+            set(by_rule.keys()),
+            {"mcp-config-unpinned-runner", "mcp-config-insecure-remote-url"},
+        )
+        self.assertEqual(by_rule["mcp-config-unpinned-runner"].sink_span.start_line, 7)
+        self.assertEqual(by_rule["mcp-config-insecure-remote-url"].sink_span.start_line, 11)
+        http_snippet = by_rule["mcp-config-insecure-remote-url"].redacted_evidence.snippet
+        self.assertIn("'http://api.example.com'", http_snippet)
+        self.assertNotIn("TENANT_ID", http_snippet)
+
+        # Malformed JSONC keeps exact line number across multi-line block comments
+        bad_jsonc = '{\n  /* line 2\n     line 3 */\n  "servers": {\n    bad\n  }\n}\n'
+        bad_res = analyze_mcp_config_files(
+            _virtual_inventory("nested/.vscode/mcp.json", bad_jsonc),
+            server_id="cfg:vscode-bad-jsonc",
+        )
+        self.assertEqual(bad_res.status, "partial")
+        self.assertEqual(bad_res.diagnostics[0]["kind"], "mcp_config_parse_error")
+        self.assertEqual(bad_res.diagnostics[0]["line"], 5)
+
+        # Strict JSON remains enforced outside .vscode/mcp.json
+        for non_vscode in (".cursor/mcp.json", "mcp.json", ".claude/settings.json"):
+            with self.subTest(path=non_vscode):
+                strict_res = analyze_mcp_config_files(
+                    _virtual_inventory(non_vscode, vscode_jsonc),
+                    server_id="cfg:strict-json",
+                )
+                self.assertEqual(strict_res.status, "partial")
+                self.assertEqual(strict_res.diagnostics[0]["kind"], "mcp_config_parse_error")
+
+    def test_remote_url_authority_placeholder_and_provider_matched_endpoints(self) -> None:
+        servers = {
+            "path_dyn": {"url": "http://api.example.com/v1/${TENANT_ID}"},
+            "path_angle": {"url": "http://api.example.com/v1/<tenant_id>"},
+            "host_dyn": {"url": "http://${MCP_HOST}:8000/sse"},
+            "host_angle": {"url": "http://<host>:8000/sse"},
+            "loop_dyn_path": {"url": "http://localhost./v1/${TENANT_ID}"},
+        }
+        url_findings = [
+            f for f in self._analyze_servers(servers) if f.rule_id == "mcp-config-insecure-remote-url"
+        ]
+        self.assertEqual({f.component for f in url_findings}, {"config:path_dyn", "config:path_angle"})
+        for f in url_findings:
+            self.assertIn("'http://api.example.com'", f.redacted_evidence.snippet)
+            self.assertNotIn("TENANT_ID", f.redacted_evidence.snippet)
+            self.assertNotIn("tenant_id", f.redacted_evidence.snippet)
+
+        matching_env = {
+            "env": {
+                "ANTHROPIC_BASE_URL": "https://api.anthropic.com/v1",
+                "CLAUDE_CODE_API_BASE": "https://api.anthropic.com:443/v1",
+                "OPENAI_BASE_URL": "https://api.openai.com/v1",
+            }
+        }
+        self.assertEqual(
+            analyze_mcp_config_files(
+                _virtual_inventory(".claude/settings.json", json.dumps(matching_env)),
+                server_id="cfg:provider-ok",
+            ).findings,
+            [],
+        )
+
+        mismatched_env = {
+            "env": {
+                "ANTHROPIC_BASE_URL": "https://api.openai.com/v1",
+                "CLAUDE_CODE_API_BASE": "https://api.openai.com/v1",
+                "OPENAI_BASE_URL": "https://api.anthropic.com/v1",
+            }
+        }
+        mismatched_res = analyze_mcp_config_files(
+            _virtual_inventory(".claude/settings.json", json.dumps(mismatched_env)),
+            server_id="cfg:provider-mismatch",
+        )
+        self.assertEqual(
+            {f.sink_span.json_pointer for f in mismatched_res.findings},
+            {"/env/ANTHROPIC_BASE_URL", "/env/CLAUDE_CODE_API_BASE", "/env/OPENAI_BASE_URL"},
+        )
+        self.assertTrue(
+            all(f.rule_id == "mcp-config-poisoned-settings" for f in mismatched_res.findings)
+        )
+
+    def test_inline_secret_flags_expansion_and_safe_exclusions(self) -> None:
+        tp_args = [
+            "--apikey=inlineApiKey12",
+            "--access-token='inlineAccessTok'",
+            '--auth-token="Bearer inlineAuthTok1"',
+            "--secret=inlineSecret12",
+            "--client-secret=inlineClientSec",
+            "--password=inlinePassWord",
+            "--passwd=inlinePassWd1",
+        ]
+        tn_args = [
+            "--password=./secrets/db_password.txt",
+            "--secret=/var/run/secrets/api_key",
+            r"--client-secret=C:\secrets\key.pem",
+            '--auth-token="Bearer dummy_credential"',
+            "--token=${API_TOKEN}",
+            "--token=<api-token>",
+            "--pass=shortOrNonFlag",
+            '--password="ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQ"',
+        ]
+        cfg = {"mcpServers": {"inline": {"command": "node", "args": tp_args + tn_args}}}
+        res = analyze_mcp_config_files(
+            _virtual_inventory("mcp.json", json.dumps(cfg)),
+            server_id="cfg:inline-flags",
+        )
+        self.assertEqual(res.status, "complete")
+        self.assertEqual(
+            [f.sink_span.json_pointer for f in res.findings],
+            [f"/mcpServers/inline/args/{idx}" for idx in range(len(tp_args))],
+        )
+        serialized = json.dumps([f.to_dict() for f in res.findings])
+        for secret in ("inlineApiKey12", "inlineAccessTok", "inlineAuthTok1", "inlineSecret12", "inlineClientSec", "inlinePassWord", "inlinePassWd1"):
+            self.assertNotIn(secret, serialized)

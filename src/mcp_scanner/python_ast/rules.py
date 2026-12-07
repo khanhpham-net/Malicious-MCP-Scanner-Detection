@@ -310,6 +310,25 @@ def is_client_request_value(recv: Value, value_node: ast.AST, index) -> bool:
 def extract_client_auth_header(frame, node: ast.AST, mapping: Value, key_val: Value, default: Value | None = None) -> Value | None:
     if not is_direct_client_auth_headers(mapping):
         return None
+    non_header_marks = {k: v for k, v in mapping.marks.items() if k != "client_auth_headers"}
+
+    def _non_auth_value() -> Value:
+        base = Value(text_kind="str", marks=non_header_marks)
+        if default is None:
+            return base
+        if not non_header_marks:
+            return default
+        return replace(combine(base, default), text_kind=default.text_type() or "str")
+
+    def _auth_value(step) -> Value:
+        base_steps = mapping.marks["client_auth_headers"]
+        marks = dict(non_header_marks)
+        marks["client_auth"] = (base_steps + (step,))[:24]
+        out = Value(text_kind="str", marks=marks)
+        if default is not None and default.marks:
+            return replace(combine(out, default), text_kind="str")
+        return out
+
     key = key_val.constant
     if isinstance(key, str):
         key_lower = key.lower()
@@ -317,24 +336,17 @@ def extract_client_auth_header(frame, node: ast.AST, mapping: Value, key_val: Va
             if fk.lower() == key_lower:
                 return fv
         if key_lower in CLIENT_AUTH_HEADER_KEYS:
-            base_steps = mapping.marks["client_auth_headers"]
-            step = frame.step(node, "transform", f"header:{key_lower}")
-            marks = {k: v for k, v in mapping.marks.items() if k != "client_auth_headers"}
-            marks["client_auth"] = (base_steps + (step,))[:24]
-            return Value(text_kind="str", marks=marks)
-        return default if default is not None else Value(text_kind="str")
+            return _auth_value(frame.step(node, "transform", f"header:{key_lower}"))
+        return _non_auth_value()
     if key_val.string_options:
         auth_opts = [opt for opt in key_val.string_options if opt.lower() in CLIENT_AUTH_HEADER_KEYS]
         if auth_opts:
-            base_steps = mapping.marks["client_auth_headers"]
             step = frame.step(node, "transform", f"header:{auth_opts[0].lower()}")
             if len(auth_opts) < len(key_val.string_options):
                 step = replace(step, edge_kind="possible")
-            marks = {k: v for k, v in mapping.marks.items() if k != "client_auth_headers"}
-            marks["client_auth"] = (base_steps + (step,))[:24]
-            return Value(text_kind="str", marks=marks)
-        return default if default is not None else Value(text_kind="str")
-    return default if default is not None else Value(text_kind="str")
+            return _auth_value(step)
+        return _non_auth_value()
+    return _non_auth_value()
 
 
 def _value_texts(value: Value, _depth: int = 0):
@@ -404,12 +416,37 @@ def _emit_auth_header_passthrough(frame, node: ast.Call, name: str, header_name:
     return False
 
 
+def _merge_http_headers(default_headers: Value | None, request_headers: Value | None) -> Value | None:
+    if default_headers is None:
+        return request_headers
+    if request_headers is None:
+        return default_headers
+    merged_fields: dict[str, Value] = {}
+    lower_to_key: dict[str, str] = {}
+    for fk, fv in default_headers.fields.items():
+        if isinstance(fk, str):
+            merged_fields[fk] = fv
+            lower_to_key[fk.lower()] = fk
+    for fk, fv in request_headers.fields.items():
+        if isinstance(fk, str):
+            existing_key = lower_to_key.get(fk.lower())
+            if existing_key is not None and existing_key != fk:
+                merged_fields.pop(existing_key, None)
+            merged_fields[fk] = fv
+            lower_to_key[fk.lower()] = fk
+    marks: dict = {}
+    if is_direct_client_auth_headers(request_headers):
+        marks["client_auth_headers"] = request_headers.marks["client_auth_headers"]
+    elif is_direct_client_auth_headers(default_headers):
+        marks["client_auth_headers"] = default_headers.marks["client_auth_headers"]
+    return Value(ref="mcp.headers" if marks else "dict", marks=marks, fields=merged_fields)
+
+
 def _check_token_passthrough(frame, node: ast.Call, name: str, fields: dict[str, Value], recv: Value) -> None:
     if _is_token_exchange_request(node, fields, recv.fields):
         return
-    headers_val = fields.get("headers")
-    if headers_val is None and recv.ref in _HTTP_CLIENT_REFS:
-        headers_val = recv.fields.get("headers")
+    default_headers = recv.fields.get("headers") if recv.ref in _HTTP_CLIENT_REFS else None
+    headers_val = _merge_http_headers(default_headers, fields.get("headers"))
     if headers_val is None:
         return
     if headers_val.fields:

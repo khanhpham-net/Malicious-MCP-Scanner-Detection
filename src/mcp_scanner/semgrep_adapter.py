@@ -473,7 +473,11 @@ def _build_semgrep_owasp_mapping(
             predicate_rationale="Informational capability matched by Semgrep rule.",
         )
     raw_primary = meta.get("owasp_primary") or defaults.get("owasp_primary")
-    primary_id = str(raw_primary).strip() if raw_primary else ""
+    primary_id = (
+        str(raw_primary).strip()
+        if raw_primary is not None and not isinstance(raw_primary, bool)
+        else ""
+    )
     if not primary_id:
         return OwaspMapping(
             status="pending_review",
@@ -484,16 +488,30 @@ def _build_semgrep_owasp_mapping(
         if meta.get("owasp_secondary") is not None
         else defaults.get("owasp_secondary", ())
     )
-    secondary_candidates = [raw_secondary] if isinstance(raw_secondary, str) else list(raw_secondary)
+    if isinstance(raw_secondary, str):
+        secondary_candidates: list[Any] = [raw_secondary]
+    elif isinstance(raw_secondary, set):
+        secondary_candidates = sorted(raw_secondary, key=str)
+    elif isinstance(raw_secondary, (list, tuple)):
+        secondary_candidates = list(raw_secondary)
+    else:
+        secondary_candidates = []
     secondary_ids = tuple(
         dict.fromkeys(
             sec
             for item in secondary_candidates
-            if (sec := str(item).strip()) and sec != primary_id
+            if item is not None
+            and not isinstance(item, bool)
+            and (sec := str(item).strip())
+            and sec != primary_id
         )
     )
     raw_primary_name = meta.get("owasp_primary_name") or defaults.get("owasp_primary_name")
-    primary_name = str(raw_primary_name).strip() if raw_primary_name else None
+    primary_name = (
+        str(raw_primary_name).strip()
+        if raw_primary_name is not None and not isinstance(raw_primary_name, bool)
+        else ""
+    ) or None
     raw_rationale = meta.get("owasp_rationale") or defaults.get("owasp_rationale")
     rationale = (
         str(raw_rationale).strip()

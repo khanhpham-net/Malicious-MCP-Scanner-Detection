@@ -378,6 +378,8 @@ def _resolve_python_imports(
     dir_parts = [part for part in base_dir.split("/") if part]
     resolved: list[str] = []
     seen: set[str] = set()
+    typing_aliases: set[str] = {"typing"}
+    type_checking_names: set[str] = {"TYPE_CHECKING"}
 
     def _add(cands: list[str]) -> None:
         for cand in cands:
@@ -385,11 +387,34 @@ def _resolve_python_imports(
                 seen.add(cand)
                 resolved.append(cand)
 
-    for node in ast.walk(tree):
+    def _is_type_checking_guard(test: ast.AST) -> bool:
+        if isinstance(test, ast.Name):
+            return test.id in type_checking_names
+        if isinstance(test, ast.Attribute):
+            return (
+                test.attr == "TYPE_CHECKING"
+                and isinstance(test.value, ast.Name)
+                and test.value.id in typing_aliases
+            )
+        return False
+
+    stack: list[ast.AST] = list(reversed(tree.body))
+    while stack:
+        node = stack.pop()
+        if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
+            # Exclude type-only import blocks while still inspecting runtime else branches.
+            stack.extend(reversed(node.orelse))
+            continue
         if isinstance(node, ast.Import):
             for alias in node.names:
+                if alias.name == "typing" and alias.asname:
+                    typing_aliases.add(alias.asname)
                 _add(_resolve_python_module_candidates(alias.name, files_by_norm))
         elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module == "typing":
+                for alias in node.names:
+                    if alias.name == "TYPE_CHECKING" and alias.asname:
+                        type_checking_names.add(alias.asname)
             anchor: str | None = None
             if node.level:
                 up = node.level - 1
@@ -408,6 +433,8 @@ def _resolve_python_imports(
                     continue
                 sub_mod = f"{node.module}.{alias.name}" if node.module else alias.name
                 _add(_resolve_python_module_candidates(sub_mod, files_by_norm, anchor=anchor))
+        else:
+            stack.extend(reversed(list(ast.iter_child_nodes(node))))
     return resolved
 
 
@@ -450,34 +477,41 @@ def _find_runtime_imported_test_paths(inventory: SourceInventory) -> set[str]:
     return protected
 
 
+def _is_test_sink_demotion_candidate(finding: Finding) -> bool:
+    """Return True if finding matches pattern-only test-path demotion preconditions."""
+    if finding.detector != "semgrep_ce":
+        return False
+    if finding.rule_id not in _PATTERN_ONLY_TEST_DEMOTABLE_RULES:
+        return False
+    if finding.sink_span is None:
+        return False
+    norm_path = finding.sink_span.path.replace("\\", "/")
+    if not _TEST_OR_SPEC_PATH_RE.search(norm_path):
+        return False
+    if (
+        "package_json_analyzer" in finding.evidence_sources
+        or "mcp_config_analyzer" in finding.evidence_sources
+    ):
+        return False
+    return finding.component == "unknown"
+
+
 def _demote_unreferenced_test_sink_findings(
     findings: list[Finding],
     *,
     protected_paths: set[str] | None = None,
     allow_demotion: bool = True,
 ) -> None:
-    """Demote unreferenced pattern-only JS/TS sink matches inside test/spec files."""
+    """Demote unreferenced pattern-only JS/TS and Python sink matches inside test/spec files."""
     if not allow_demotion:
         return
     protected = {p.replace("\\", "/") for p in (protected_paths or ())}
     for finding in findings:
-        if finding.detector != "semgrep_ce":
+        if not _is_test_sink_demotion_candidate(finding):
             continue
-        if finding.rule_id not in _PATTERN_ONLY_TEST_DEMOTABLE_RULES:
-            continue
-        if finding.sink_span is None:
-            continue
+        assert finding.sink_span is not None
         norm_path = finding.sink_span.path.replace("\\", "/")
-        if not _TEST_OR_SPEC_PATH_RE.search(norm_path):
-            continue
         if norm_path in protected:
-            continue
-        if (
-            "package_json_analyzer" in finding.evidence_sources
-            or "mcp_config_analyzer" in finding.evidence_sources
-        ):
-            continue
-        if finding.component != "unknown":
             continue
         finding.severity = "low"
         finding.evidence_strength = "heuristic_only"
@@ -1239,10 +1273,21 @@ def run_scan(
     # Attach file-level install-time hook/binding.gyp and MCP launcher provenance to findings confirmed by AST/Semgrep
     _attach_install_script_provenance(findings, pkg_result.install_script_provenance)
     _attach_launcher_provenance(findings, mcp_cfg_result.launcher_target_provenance)
+    allow_test_demotion = (
+        not mcp_cfg_result.has_unresolved_launcher_target and not inventory.timed_out
+    )
+    has_demotable_candidate = allow_test_demotion and any(
+        _is_test_sink_demotion_candidate(finding) for finding in findings
+    )
+    protected_test_paths = (
+        pkg_result.entrypoint_paths | _find_runtime_imported_test_paths(inventory)
+        if has_demotable_candidate
+        else pkg_result.entrypoint_paths
+    )
     _demote_unreferenced_test_sink_findings(
         findings,
-        protected_paths=pkg_result.entrypoint_paths | _find_runtime_imported_test_paths(inventory),
-        allow_demotion=not mcp_cfg_result.has_unresolved_launcher_target,
+        protected_paths=protected_test_paths,
+        allow_demotion=allow_test_demotion,
     )
     frameworks = sorted(set(pkg_result.frameworks) | set(py_data["frameworks"]))
     findings = apply_taxonomy_mappings(findings, frameworks=frameworks)

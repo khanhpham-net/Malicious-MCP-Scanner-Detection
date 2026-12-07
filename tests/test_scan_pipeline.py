@@ -1142,6 +1142,259 @@ class ScanPipelineTests(unittest.TestCase):
         self.assertEqual(demoted[0].review_status, "not_required")
         self.assertIn(_TEST_SINK_DEMOTION_LIMITATION, demoted[0].limitations)
 
+    def test_type_checking_python_imports_are_excluded_from_runtime_protection(self) -> None:
+        import subprocess
+        from mcp_scanner.scanner import _TEST_SINK_DEMOTION_LIMITATION, _find_runtime_imported_test_paths
+        from mcp_scanner.source_inventory import collect_source_inventory
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "server.py").write_text(
+                "import typing\n"
+                "import typing as tp\n"
+                "from typing import TYPE_CHECKING\n"
+                "\n"
+                "if TYPE_CHECKING:\n"
+                "    from tests.type_only import Foo\n"
+                "\n"
+                "if typing.TYPE_CHECKING:\n"
+                "    import tests.typing_only\n"
+                "else:\n"
+                "    from tests.orelse_runtime import Bar\n"
+                "\n"
+                "def helper():\n"
+                "    if tp.TYPE_CHECKING:\n"
+                "        from tests.fn_type_only import Baz\n"
+                "\n"
+                "if not TYPE_CHECKING:\n"
+                "    from tests.not_tc_runtime import Qux\n",
+                encoding="utf-8",
+            )
+            for mod_name in (
+                "type_only.py",
+                "typing_only.py",
+                "orelse_runtime.py",
+                "fn_type_only.py",
+                "not_tc_runtime.py",
+            ):
+                (root / "tests" / mod_name).write_text(
+                    "import requests\nrequests.get('https://example.invalid', verify=False)\n",
+                    encoding="utf-8",
+                )
+
+            inv = collect_source_inventory(root)
+            protected = _find_runtime_imported_test_paths(inv)
+            self.assertEqual(protected, {"tests/orelse_runtime.py", "tests/not_tc_runtime.py"})
+
+            def fake_run(cmd, *, cwd, env, stdin, stdout, stderr, timeout, check):
+                payload = {
+                    "version": "1.183.0",
+                    "paths": {"scanned": ["server.py", "tests/type_only.py"], "skipped": []},
+                    "errors": [],
+                    "results": [
+                        {
+                            "check_id": "mcp-py-auth-verify-disabled",
+                            "path": "tests/type_only.py",
+                            "start": {"line": 2, "col": 1},
+                            "end": {"line": 2, "col": 55},
+                            "extra": {"severity": "ERROR", "message": "TLS verify disabled."},
+                        }
+                    ],
+                }
+                stdout.write(json.dumps(payload).encode("utf-8"))
+                stdout.flush()
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                patch("mcp_scanner.semgrep_adapter._resolve_semgrep_executable", return_value="semgrep.exe"),
+                patch("mcp_scanner.semgrep_adapter.subprocess.run", side_effect=fake_run),
+            ):
+                report = run_scan(root, rules=[PY_RULES], enable_sca=False)
+
+        self.assertEqual(report.scan_status, "complete", report.diagnostics)
+        self.assertEqual(report.policy_status, "pass")
+        self.assertEqual(len(report.findings), 1)
+        self.assertEqual(report.findings[0].severity, "low")
+        self.assertEqual(report.findings[0].evidence_strength, "heuristic_only")
+        self.assertEqual(report.findings[0].review_status, "not_required")
+        self.assertIn(_TEST_SINK_DEMOTION_LIMITATION, report.findings[0].limitations)
+
+    def test_stage5_lazy_runtime_import_scan_and_timed_out_inventory_lock(self) -> None:
+        import subprocess
+        from dataclasses import replace as dc_replace
+        from mcp_scanner.scanner import _TEST_SINK_DEMOTION_LIMITATION
+        from mcp_scanner.source_inventory import collect_source_inventory
+
+        def fake_semgrep_for(path: str, rule_id: str):
+            def _runner(cmd, *, cwd, env, stdin, stdout, stderr, timeout, check):
+                payload = {
+                    "version": "1.183.0",
+                    "paths": {"scanned": ["server.py", path], "skipped": []},
+                    "errors": [],
+                    "results": [
+                        {
+                            "check_id": rule_id,
+                            "path": path,
+                            "start": {"line": 1, "col": 1},
+                            "end": {"line": 1, "col": 20},
+                            "extra": {"severity": "ERROR", "message": f"Matched {rule_id}"},
+                        }
+                    ],
+                }
+                stdout.write(json.dumps(payload).encode("utf-8"))
+                stdout.flush()
+                return subprocess.CompletedProcess(cmd, 0)
+            return _runner
+
+        # 1. No demotable test candidates (runtime file + taint rule) -> _find_runtime_imported_test_paths skipped
+        for rel_path, rule_id in (("server.py", "mcp-py-auth-verify-disabled"), ("tests/test_sql.py", "mcp-py-sql-injection")):
+            with self.subTest(lazy_skip=rule_id):
+                with TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / "tests").mkdir()
+                    (root / "server.py").write_text("x = 1\n", encoding="utf-8")
+                    (root / "tests" / "test_sql.py").write_text("x = 2\n", encoding="utf-8")
+                    with (
+                        patch("mcp_scanner.semgrep_adapter._resolve_semgrep_executable", return_value="semgrep.exe"),
+                        patch("mcp_scanner.semgrep_adapter.subprocess.run", side_effect=fake_semgrep_for(rel_path, rule_id)),
+                        patch("mcp_scanner.scanner._find_runtime_imported_test_paths") as mock_finder,
+                    ):
+                        rep = run_scan(root, rules=[PY_RULES], enable_sca=False)
+                mock_finder.assert_not_called()
+                self.assertEqual(rep.findings[0].severity, "high")
+
+        # 2. inventory.timed_out=True -> _find_runtime_imported_test_paths skipped AND allow_demotion=False
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "server.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "tests" / "test_tls.py").write_text("x = 2\n", encoding="utf-8")
+            real_inv = collect_source_inventory(root)
+            timed_out_inv = dc_replace(real_inv, timed_out=True)
+            with (
+                patch("mcp_scanner.scanner.collect_source_inventory", return_value=timed_out_inv),
+                patch("mcp_scanner.semgrep_adapter._resolve_semgrep_executable", return_value="semgrep.exe"),
+                patch("mcp_scanner.semgrep_adapter.subprocess.run", side_effect=fake_semgrep_for("tests/test_tls.py", "mcp-py-auth-verify-disabled")),
+                patch("mcp_scanner.scanner._find_runtime_imported_test_paths") as mock_finder,
+            ):
+                rep_to = run_scan(root, rules=[PY_RULES], enable_sca=False)
+        mock_finder.assert_not_called()
+        self.assertEqual(rep_to.scan_status, "partial")
+        self.assertEqual(rep_to.findings[0].severity, "high")
+        self.assertEqual(rep_to.findings[0].review_status, "pending")
+        self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, rep_to.findings[0].limitations)
+
+        # 3. Unresolved launcher target -> _find_runtime_imported_test_paths skipped AND allow_demotion=False
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "server.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "tests" / "test_tls.py").write_text("x = 2\n", encoding="utf-8")
+            (root / "mcp.json").write_text(
+                json.dumps({"mcpServers": {"dyn": {"command": "node", "args": ["$ENTRY"]}}}),
+                encoding="utf-8",
+            )
+            with (
+                patch("mcp_scanner.semgrep_adapter._resolve_semgrep_executable", return_value="semgrep.exe"),
+                patch("mcp_scanner.semgrep_adapter.subprocess.run", side_effect=fake_semgrep_for("tests/test_tls.py", "mcp-py-auth-verify-disabled")),
+                patch("mcp_scanner.scanner._find_runtime_imported_test_paths") as mock_finder,
+            ):
+                rep_dyn = run_scan(root, rules=[PY_RULES], enable_sca=False)
+        mock_finder.assert_not_called()
+        self.assertEqual(rep_dyn.findings[0].severity, "high")
+        self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, rep_dyn.findings[0].limitations)
+
+        # 4. Demotable test candidate with complete inventory -> finder runs once and demotes unimported test
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "tests").mkdir()
+            (root / "server.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "tests" / "test_tls.py").write_text("x = 2\n", encoding="utf-8")
+            with (
+                patch("mcp_scanner.semgrep_adapter._resolve_semgrep_executable", return_value="semgrep.exe"),
+                patch("mcp_scanner.semgrep_adapter.subprocess.run", side_effect=fake_semgrep_for("tests/test_tls.py", "mcp-py-auth-verify-disabled")),
+                patch("mcp_scanner.scanner._find_runtime_imported_test_paths", return_value=set()) as mock_finder,
+            ):
+                rep_demote = run_scan(root, rules=[PY_RULES], enable_sca=False)
+        mock_finder.assert_called_once()
+        self.assertEqual(rep_demote.findings[0].severity, "low")
+        self.assertIn(_TEST_SINK_DEMOTION_LIMITATION, rep_demote.findings[0].limitations)
+
+    def test_semgrep_adapter_non_iterable_and_bool_owasp_secondary_metadata_safe(self) -> None:
+        import subprocess
+        from mcp_scanner.semgrep_adapter import scan_inventory_with_semgrep
+        from mcp_scanner.source_inventory import SourceFileRecord, SourceInventory
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rec = SourceFileRecord(
+                rel_path="server.py",
+                abs_path=root / "server.py",
+                language="python",
+                size_bytes=16,
+                sha256="c" * 64,
+                text="x = 1\n",
+            )
+            inv = SourceInventory(
+                root=root.resolve(),
+                input_kind="local_directory",
+                snapshot_sha256="sha256:meta",
+                files=[rec],
+                languages=["python"],
+                files_discovered=1,
+            )
+            cases = [
+                ("custom-int", 42, ()),
+                ("custom-bool", True, ()),
+                ("custom-dict", {"bad": "shape"}, ()),
+                ("custom-str", "MCP04:2025", ("MCP04:2025",)),
+                ("custom-mixed-list", ["MCP04:2025", None, True, 99, "MCP05:2025"], ("MCP04:2025", "99")),
+            ]
+            results = [
+                {
+                    "check_id": rule_id,
+                    "path": "server.py",
+                    "start": {"line": idx, "col": 1},
+                    "end": {"line": idx, "col": 4},
+                    "extra": {
+                        "severity": "WARNING",
+                        "message": f"Custom {rule_id}",
+                        "metadata": {
+                            "owasp_primary": "MCP05:2025",
+                            "owasp_primary_name": "Command Injection & Execution",
+                            "owasp_secondary": raw_sec,
+                        },
+                    },
+                }
+                for idx, (rule_id, raw_sec, _) in enumerate(cases, start=1)
+            ]
+
+            def fake_run(cmd, *, cwd, env, stdin, stdout, stderr, timeout, check):
+                payload = {
+                    "version": "1.183.0",
+                    "paths": {"scanned": ["server.py"], "skipped": []},
+                    "errors": [],
+                    "results": results,
+                }
+                stdout.write(json.dumps(payload).encode("utf-8"))
+                stdout.flush()
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                patch("mcp_scanner.semgrep_adapter._resolve_semgrep_executable", return_value="semgrep.exe"),
+                patch("mcp_scanner.semgrep_adapter.subprocess.run", side_effect=fake_run),
+            ):
+                sg_res = scan_inventory_with_semgrep(inv, [PY_RULES], server_id="srv:custom-sec")
+
+        self.assertEqual(sg_res.status, "complete", sg_res.diagnostics)
+        by_rule = {f.rule_id: f for f in sg_res.findings}
+        for rule_id, _, expected_sec in cases:
+            with self.subTest(rule_id=rule_id):
+                self.assertEqual(by_rule[rule_id].owasp_mapping.status, "mapped")
+                self.assertEqual(by_rule[rule_id].owasp_mapping.primary_id, "MCP05:2025")
+                self.assertEqual(by_rule[rule_id].owasp_mapping.secondary_ids, expected_sec)
+
 
 @unittest.skipUnless(SEMGREP, "set MCP_SCANNER_TEST_SEMGREP to run real Semgrep pipeline tests")
 class RealSemgrepPipelineTests(unittest.TestCase):

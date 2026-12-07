@@ -1209,9 +1209,6 @@ class Frame:
                 return runner_res
         resolved = self.first_party_call(node, callee, args, kw, possible=possible)
         if resolved is not None:
-            method_attr = node.func.attr if isinstance(node.func, ast.Attribute) else ""
-            if rules.is_token_exchange_call(name, method_attr):
-                return rules.strip_client_auth(resolved)
             return resolved
         owner = callee.bound_to
         if owner and owner.ref in self.engine.index.classes:
