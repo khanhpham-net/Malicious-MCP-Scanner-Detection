@@ -1677,3 +1677,290 @@ module.exports = { forward, forwardWithLet, forwardNonAuth };
         actual = {(f.sink_span.path, f.sink_span.start_line) for f in findings}
         self.assertEqual(actual, expected)
         return findings
+
+    def test_py_insecure_network_bind_reports_wildcards_and_skips_loopback_and_non_mcp(self) -> None:
+        fixtures = {
+            "tp_fastmcp.py": """\
+from mcp.server.fastmcp import FastMCP
+from starlette.middleware import Middleware
+from starlette.middleware.cors import CORSMiddleware
+import uvicorn
+from uvicorn import run
+
+m1 = FastMCP("demo", host="0.0.0.0")  # finding
+m2 = FastMCP("demo2", host="::", port=8000)  # finding
+uvicorn.run(m1.sse_app(), host="0.0.0.0", port=8000)  # finding
+uvicorn.run(m1.sse_app(), host="::", port=8000)  # finding
+run(m1.sse_app(), host="0.0.0.0")  # finding
+uvicorn.Config(m1.sse_app(), host="::", port=8000)  # finding
+m1.run(transport="sse", host="0.0.0.0")  # finding
+m1.run(transport="sse", host="::")  # finding
+app.add_middleware(CORSMiddleware, allow_origins=["*"])  # finding
+app.add_middleware(CORSMiddleware, allow_origins=["https://a.example", "*"])  # finding
+CORSMiddleware(app, allow_origins=["*"])  # finding
+Middleware(CORSMiddleware, allow_origins=["*", "https://a.example"])  # finding
+ORIGINS = ["*"]
+app.add_middleware(CORSMiddleware, allow_origins=ORIGINS)  # finding
+
+# Safe loopback and restricted CORS configurations
+FastMCP("safe1", host="127.0.0.1")
+FastMCP("safe2", host="localhost")
+FastMCP("safe3", host="::1")
+uvicorn.run(m1.sse_app(), host="127.0.0.1", port=8000)
+m1.run(transport="sse", host="127.0.0.1")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["https://app.example.com"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+app.add_middleware(CORSMiddleware, allow_origins=["https://*.example.com", "http://localhost:3000"])
+REASSIGNED = ["*"]
+REASSIGNED = ["https://app.example.com"]
+app.add_middleware(CORSMiddleware, allow_origins=REASSIGNED)
+""",
+            "tp_fastmcp_try.py": """\
+try:
+    from fastmcp import FastMCP
+except ImportError:
+    from mcp.server.fastmcp import FastMCP
+
+edge = FastMCP("edge", host="0.0.0.0")  # finding
+edge_ok = FastMCP("edge_ok", host="127.0.0.1")
+""",
+            "tn_non_mcp_web.py": """\
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+import uvicorn
+
+app = FastAPI()
+app.add_middleware(CORSMiddleware, allow_origins=["*"])
+uvicorn.run(app, host="0.0.0.0", port=8000)
+app.run(host="::")
+""",
+        }
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for filename, source in fixtures.items():
+                (root / filename).write_text(source, encoding="utf-8")
+            result = self._scan_dir(root, [PY_RULES])
+
+        self.assertEqual(result.status, "complete", result.diagnostics)
+        findings = [f for f in result.findings if f.rule_id == "mcp-py-insecure-network-bind"]
+        expected = {
+            (path, line_number)
+            for path, source in fixtures.items()
+            for line_number, line in enumerate(source.splitlines(), start=1)
+            if line.endswith("# finding")
+        }
+        actual = {(f.sink_span.path, f.sink_span.start_line) for f in findings}
+        self.assertEqual(actual, expected)
+        for finding in findings:
+            self.assertEqual(finding.kind, "config_risk")
+            self.assertEqual(finding.category, "config_auth")
+            self.assertEqual(finding.severity, "medium")
+            self.assertEqual(finding.mcp_surface, "A2")
+            self.assertEqual(finding.cwe_ids, ["CWE-668"])
+            self.assertEqual(finding.owasp_mapping.primary_id, "MCP07:2025")
+            self.assertEqual(finding.owasp_mapping.secondary_ids, ("MCP04:2025",))
+            self.assertTrue(finding.redacted_evidence.secrets_redacted)
+
+    def test_js_insecure_network_bind_reports_wildcards_and_skips_loopback_and_non_mcp(self) -> None:
+        fixtures = {
+            "esm_server.ts": """\
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import cors from "cors";
+import http from "node:http";
+
+const app = http.createServer();
+app.listen(3000, "0.0.0.0"); // finding
+app.listen(3001, "::", () => {}); // finding
+app.listen({ port: 3002, host: "0.0.0.0" }); // finding
+app.listen({ port: 3003, hostname: "::" }, () => {}); // finding
+const opts = { port: 3004, host: "0.0.0.0" };
+app.listen(opts); // finding
+Bun.serve({ port: 3005, hostname: "0.0.0.0", fetch: () => new Response("ok") }); // finding
+cors({ origin: "*" }); // finding
+cors({ origin: ["https://app.example.com", "*"] }); // finding
+res.setHeader("Access-Control-Allow-Origin", "*"); // finding
+res.header("access-control-allow-origin", "*"); // finding
+res.set("Access-Control-Allow-Origin", "*"); // finding
+res.writeHead(200, { "Access-Control-Allow-Origin": "*" }); // finding
+
+// Safe loopback and restricted CORS configurations
+app.listen(3006, "127.0.0.1");
+app.listen(3007, "localhost");
+app.listen({ port: 3008, host: "::1" });
+let safeOpts = { port: 3009, host: "0.0.0.0" };
+safeOpts = { port: 3009, host: "127.0.0.1" };
+app.listen(safeOpts);
+cors({ origin: ["https://app.example.com"] });
+cors({ origin: true });
+res.setHeader("Access-Control-Allow-Origin", "https://app.example.com");
+""",
+            "cjs_fastmcp.js": """\
+const { FastMCP } = require("fastmcp");
+const corsMw = require("cors");
+
+server.listen(8080, "0.0.0.0"); // finding
+server.use(corsMw({ origin: "*" })); // finding
+server.listen(8081, "127.0.0.1");
+""",
+            "framework_server.ts": """\
+import { MCPServer } from "mcp-framework";
+import fastifyCors from "@fastify/cors";
+
+fastify.register(fastifyCors, { origin: "*" }); // finding
+fastify.listen({ port: 8080, host: "::" }); // finding
+fastify.listen({ port: 8081, host: "127.0.0.1" });
+""",
+            "non_mcp_express.ts": """\
+import express from "express";
+import cors from "cors";
+
+const app = express();
+app.use(cors({ origin: "*" }));
+app.listen(3000, "0.0.0.0");
+res.setHeader("Access-Control-Allow-Origin", "*");
+""",
+        }
+        findings = self._scan_marked_js_ts_fixtures(fixtures, "mcp-js-insecure-network-bind")
+        for finding in findings:
+            self.assertEqual(finding.kind, "config_risk")
+            self.assertEqual(finding.category, "config_auth")
+            self.assertEqual(finding.severity, "medium")
+            self.assertEqual(finding.mcp_surface, "A2")
+            self.assertEqual(finding.cwe_ids, ["CWE-668"])
+            self.assertEqual(finding.owasp_mapping.primary_id, "MCP07:2025")
+            self.assertEqual(finding.owasp_mapping.secondary_ids, ("MCP04:2025",))
+            self.assertTrue(finding.redacted_evidence.secrets_redacted)
+
+    def _assert_auth_verify_disabled_fields(self, findings) -> None:
+        self.assertTrue(findings)
+        for finding in findings:
+            self.assertEqual(finding.kind, "vulnerability")
+            self.assertEqual(finding.category, "config_auth")
+            self.assertEqual(finding.severity, "high")
+            self.assertEqual(finding.mcp_surface, "A5")
+            self.assertEqual(finding.cwe_ids, ["CWE-295", "CWE-347"])
+            self.assertEqual(finding.owasp_mapping.status, "mapped")
+            self.assertEqual(finding.owasp_mapping.primary_id, "MCP07:2025")
+            self.assertTrue(finding.redacted_evidence.secrets_redacted)
+
+    def test_py_auth_verify_disabled_reports_disabled_verification_and_skips_safe_configs(self) -> None:
+        fixtures = {
+            "tp_tls.py": """\
+import ssl
+import jwt
+import httpx
+import requests
+import aiohttp
+
+requests.get("https://a.example", verify=False)  # finding
+requests.post("https://a.example", json={}, verify=False)  # finding
+requests.Session().get("https://a.example", verify=False)  # finding
+httpx.get("https://a.example", verify=False)  # finding
+httpx.Client(verify=False)  # finding
+httpx.AsyncClient(timeout=3, verify=False)  # finding
+sess = requests.Session()
+sess.verify = False  # finding
+sess.get("https://a.example", verify=False)  # finding
+aiohttp.TCPConnector(ssl=False)  # finding
+
+
+async def fetch(session):
+    return await session.get("https://a.example", ssl=False)  # finding
+
+
+ssl._create_unverified_context()  # finding
+ssl._create_default_https_context = ssl._create_unverified_context  # finding
+ctx = ssl.create_default_context()
+ctx.check_hostname = False  # finding
+ctx.verify_mode = ssl.CERT_NONE  # finding
+jwt.decode(token, options={"verify_signature": False})  # finding
+jwt.decode(token, options={"verify_exp": False, "verify_signature": False}, algorithms=["HS256"])  # finding
+jwt.decode(token, key, verify=False)  # finding
+""",
+            "tn_safe.py": """\
+import ssl
+import jwt
+import httpx
+import requests
+import aiohttp
+
+requests.get("https://a.example", verify=True)
+requests.get("https://a.example", verify="/etc/ssl/ca.pem")
+requests.get("https://a.example")
+httpx.Client(verify=ssl.create_default_context())
+safe = requests.Session()
+safe.verify = "/etc/ssl/ca.pem"
+ctx = ssl.create_default_context()
+ctx.check_hostname = True
+ctx.verify_mode = ssl.CERT_REQUIRED
+jwt.decode(token, key, algorithms=["HS256"], options={"verify_exp": False})
+jwt.decode(token, key, algorithms=["HS256"], options={"verify_signature": True})
+widget.verify = False
+form.validate(verify=False)
+aiohttp.TCPConnector(ssl=ctx)
+uvicorn.run(app, ssl=False)
+""",
+        }
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for filename, source in fixtures.items():
+                (root / filename).write_text(source, encoding="utf-8")
+            result = self._scan_dir(root, [PY_RULES, JS_TS_RULES])
+
+        self.assertEqual(result.status, "complete", result.diagnostics)
+        findings = [f for f in result.findings if f.rule_id == "mcp-py-auth-verify-disabled"]
+        expected = {
+            (path, line_number)
+            for path, source in fixtures.items()
+            for line_number, line in enumerate(source.splitlines(), start=1)
+            if line.endswith("# finding")
+        }
+        actual = {(f.sink_span.path, f.sink_span.start_line) for f in findings}
+        self.assertEqual(actual, expected)
+        self._assert_auth_verify_disabled_fields(findings)
+        self.assertFalse(any(f.rule_id == "mcp-js-auth-verify-disabled" for f in result.findings))
+
+    def test_js_auth_verify_disabled_reports_disabled_tls_verification_and_skips_safe_configs(self) -> None:
+        fixtures = {
+            "tp_tls.ts": """\
+import https from "node:https";
+import tls from "node:tls";
+import axios from "axios";
+
+const agent = new https.Agent({ rejectUnauthorized: false }); // finding
+tls.connect({ host: "h", port: 443, rejectUnauthorized: false }); // finding
+axios.get("https://a.example", { httpsAgent: new https.Agent({ rejectUnauthorized: false }) }); // finding
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"; // finding
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0'; // finding
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = 0; // finding
+process.env["NODE_TLS_REJECT_UNAUTHORIZED"] = "0"; // finding
+process.env['NODE_TLS_REJECT_UNAUTHORIZED'] = '0'; // finding
+process.env["NODE_TLS_REJECT_UNAUTHORIZED"] = 0; // finding
+agent.options.rejectUnauthorized = false; // finding
+spawn("srv", [], { env: { ...process.env, NODE_TLS_REJECT_UNAUTHORIZED: "0" } }); // finding
+""",
+            "tp_tls.js": """\
+const https = require("https");
+const insecure = new https.Agent({ rejectUnauthorized: false }); // finding
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"; // finding
+""",
+            "tn_safe.ts": """\
+import https from "node:https";
+import tls from "node:tls";
+
+new https.Agent({ rejectUnauthorized: true });
+tls.connect({ host: "h", rejectUnauthorized: !allowInsecure });
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = "1";
+process.env["NODE_TLS_REJECT_UNAUTHORIZED"] = "1";
+process.env.NODE_TLS_REJECT_UNAUTHORIZED = 1;
+delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+agent.options.rejectUnauthorized = true;
+const unrelated = { allowUnauthorized: false, verify: false };
+""",
+        }
+        findings = self._scan_marked_js_ts_fixtures(fixtures, "mcp-js-auth-verify-disabled")
+        self._assert_auth_verify_disabled_fields(findings)
