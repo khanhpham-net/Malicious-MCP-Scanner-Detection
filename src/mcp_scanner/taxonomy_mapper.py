@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 
 from .models import Finding, MitreAtlasMapping, OwaspMapping
 from .package_json_analyzer import MCP_JS_PACKAGES
@@ -22,12 +22,20 @@ _OWASP_NAMES = {
     4: "Software Supply Chain Attacks & Dependency Tampering",
     5: "Command Injection & Execution",
     6: "Prompt Injection via Contextual Payloads",
+    7: "Insufficient Authentication & Authorization",
+    8: "Lack of Audit and Telemetry",
+    9: "Shadow MCP Servers",
+    10: "Context Injection & Over-Sharing",
 }
 _ATLAS = {
-    "AML.T0051.001": ("Indirect", "AML.TA0005"),
-    "AML.T0050": ("Command and Scripting Interpreter", "AML.TA0005"),
-    "AML.T0110.001": ("Implementation", "AML.TA0006"),
-    "AML.T0086": ("Exfiltration via AI Agent Tool Invocation", "AML.TA0010"),
+    "AML.T0051.001": ("Indirect", ("AML.TA0005",)),
+    "AML.T0050": ("Command and Scripting Interpreter", ("AML.TA0005",)),
+    "AML.T0110.001": ("Implementation", ("AML.TA0006",)),
+    "AML.T0086": ("Exfiltration via AI Agent Tool Invocation", ("AML.TA0010",)),
+    "AML.T0068": ("LLM Prompt Obfuscation", ("AML.TA0007",)),
+    "AML.T0081": ("Modify AI Agent Configuration", ("AML.TA0006", "AML.TA0007")),
+    "AML.T0083": ("Credentials from AI Agent Configuration", ("AML.TA0013",)),
+    "AML.T0132": ("Misconfigured or Publicly Exposed AI Services", ("AML.TA0004",)),
 }
 _P_SURFACES = {
     "description": "A4", "schema": "A4", "tool-result": "A6",
@@ -45,6 +53,7 @@ _P_RULE_SURFACES = {
     for suffix in _P_SUFFIXES
 }
 _OFFLINE_CHAIN = "mcp-p-offline-instruction-chain"
+_HIDDEN_TEXT = "mcp-p-hidden-text-obfuscation"
 _CREDENTIAL_SOURCES = {
     "environment credential", "environment values", "credential file read", "credential document read",
 }
@@ -65,11 +74,77 @@ _LIFECYCLE_EXECUTION = {
     "mcp-pkg-lifecycle-download-exec", "mcp-pkg-lifecycle-reverse-shell",
     "mcp-pkg-lifecycle-obfuscated-exec", "mcp-pkg-lifecycle-inline-dynamic-exec",
 }
+
+
+@dataclass(frozen=True)
+class _StaticMapping:
+    risk: int
+    reason: str
+    secondary: tuple[int, ...] = ()
+    llm: tuple[str, ...] = ()
+    technique: str | None = None
+    cisco: tuple[str, ...] = ()
+    atlas_applicable: bool = True
+
+
+_SQL = _StaticMapping(5, "The rule identifies input flowing into SQL syntax; an ATLAS-specific technique requires review.")
+_EXPOSED_SERVICE = _StaticMapping(
+    7, "The rule identifies a network binding or CORS configuration that can expose an MCP service.",
+    secondary=(4,), technique="AML.T0132", cisco=("AISubtech-9.1.3",),
+)
+_AUTH_VERIFY = _StaticMapping(7, "The rule identifies disabled verification; exploitation is unobserved.")
+_TOKEN_PASSTHROUGH = _StaticMapping(7, "The rule identifies token passthrough; token theft or replay is unobserved.")
+_SEMGREP_MAPPINGS = {
+    "mcp-py-sql-injection": _SQL,
+    "mcp-js-sql-injection": _SQL,
+    "mcp-js-path-traversal": _StaticMapping(
+        5, "Input can traverse the intended path boundary; generic traversal has no ATLAS-specific mechanism.",
+        secondary=(2,), atlas_applicable=False,
+    ),
+    "mcp-py-insecure-network-bind": _EXPOSED_SERVICE,
+    "mcp-js-insecure-network-bind": _EXPOSED_SERVICE,
+    "mcp-py-auth-verify-disabled": _AUTH_VERIFY,
+    "mcp-js-auth-verify-disabled": _AUTH_VERIFY,
+    "mcp-js-sensitive-log-output": _StaticMapping(
+        1, "Sensitive data reaches local logging; an external recipient is unverified.", secondary=(8,),
+    ),
+    "mcp-js-token-passthrough": _TOKEN_PASSTHROUGH,
+}
 _KNOWN_SEMGREP = {
     "mcp-shell-input", "mcp-path-traversal-read", "mcp-js-child-process-exec",
     "mcp-js-obfuscated-exec", "mcp-js-dynamic-code-exec", "mcp-js-env-to-network",
     "mcp-js-sensitive-file-to-network", "mcp-js-sensitive-fs-capability",
+} | _SEMGREP_MAPPINGS.keys()
+_CONFIG_MAPPINGS = {
+    "mcp-config-hardcoded-secret": _StaticMapping(
+        1, "The configuration contains a literal credential that a reader could obtain.",
+        technique="AML.T0083", cisco=("AITech-8.2",),
+    ),
+    "mcp-config-poisoned-settings": _StaticMapping(
+        1, "The agent configuration contains settings that can redirect behavior or weaken approval controls.",
+        secondary=(2,), technique="AML.T0081", cisco=("AISubtech-9.1.2",),
+    ),
+    "mcp-config-unpinned-runner": _StaticMapping(
+        4, "The launcher uses an unpinned package; a version-to-version behavior change is unobserved.",
+        llm=("LLM03:2025",), atlas_applicable=False,
+    ),
+    "mcp-config-insecure-remote-url": _StaticMapping(
+        9, "The configuration points at a non-loopback MCP endpoint over cleartext HTTP.",
+        secondary=(7,), technique="AML.T0132", cisco=("AISubtech-9.1.3",),
+    ),
 }
+_PYTHON_MAPPINGS = {
+    "token-passthrough": _TOKEN_PASSTHROUGH,
+    "audit-logging-disabled": _StaticMapping(
+        8, "The finding identifies missing audit telemetry.", atlas_applicable=False,
+    ),
+    "shared-global-context": _StaticMapping(
+        10, "Transport handlers share context; cross-tenant modification or disclosure is unobserved.",
+    ),
+}
+_FLOATING_VERSION = _StaticMapping(
+    4, "The dependency selector allows a floating version.", llm=("LLM03:2025",), atlas_applicable=False,
+)
 _EXECUTION_CISCO = ("AISubtech-9.1.1", "AISubtech-12.1.3")
 _INJECTION_CISCO = ("AISubtech-9.1.4", "AISubtech-12.1.3")
 _EXFIL_CISCO = ("AITech-8.2", "AISubtech-8.2.3")
@@ -93,16 +168,38 @@ def _owasp(finding: Finding, risk: int, rationale: str, *,
 
 def _atlas(technique: str, rationale: str, *, secondary: tuple[str, ...] = (),
            cisco: tuple[str, ...] = ()) -> MitreAtlasMapping:
-    name, tactic = _ATLAS[technique]
+    name, tactics = _ATLAS[technique]
     return MitreAtlasMapping(
         status="mapped", predicate_rationale=rationale, primary_technique_id=technique,
-        primary_technique_name=name, tactic_ids=(tactic,), secondary_technique_ids=secondary,
+        primary_technique_name=name, tactic_ids=tactics, secondary_technique_ids=secondary,
         cisco_aitech_ids=cisco,
     )
 
 
 def _unmapped(rationale: str, *, applicable: bool = True) -> MitreAtlasMapping:
     return MitreAtlasMapping("pending_review" if applicable else "not_applicable", rationale)
+
+
+def _map_static(finding: Finding, mapping: _StaticMapping) -> MitreAtlasMapping:
+    if finding.sink_span is None:
+        return _unmapped("The static finding lacks a source location.")
+    _owasp(finding, mapping.risk, mapping.reason, secondary=mapping.secondary, llm=mapping.llm)
+    if mapping.technique:
+        return _atlas(mapping.technique, mapping.reason, cisco=mapping.cisco)
+    return _unmapped(mapping.reason, applicable=mapping.atlas_applicable)
+
+
+def _map_hidden_text(finding: Finding) -> MitreAtlasMapping:
+    if (finding.sink_span is None or finding.evidence_strength != "verified"
+            or finding.mcp_surface not in _P_SURFACES.values()):
+        return _unmapped("Mapping hidden text requires verified control characters on a located MCP surface.")
+    reason = "Static evidence locates hidden control characters in MCP text; agent behavior is unobserved."
+    _owasp(finding, 3, reason, secondary=(6,), llm=("LLM01:2025",))
+    secondary = ("AML.T0110.000",) if (
+        finding.mcp_surface == "A4" and finding.component.startswith("tool:")
+    ) else ()
+    return _atlas("AML.T0068", reason, secondary=secondary,
+                  cisco=("AISubtech-11.1.2", "AISubtech-12.1.2"))
 
 
 def _map_p(finding: Finding) -> MitreAtlasMapping:
@@ -151,6 +248,8 @@ def _map_semgrep(finding: Finding) -> MitreAtlasMapping:
             secondary_ids=(), predicate_rationale=reason,
         )
         return _unmapped(reason)
+    if rule in _SEMGREP_MAPPINGS:
+        return _map_static(finding, _SEMGREP_MAPPINGS[rule])
     if rule == "mcp-path-traversal-read" and "CWE-22" in finding.cwe_ids:
         return _unmapped("Generic path traversal lacks an ATLAS-specific mechanism.", applicable=False)
     if not span:
@@ -190,6 +289,8 @@ def _capability(finding: Finding) -> MitreAtlasMapping:
 
 def _map_python(finding: Finding) -> MitreAtlasMapping:
     rule = finding.rule_id.removeprefix("mcp-py-")
+    if rule in _PYTHON_MAPPINGS:
+        return _map_static(finding, _PYTHON_MAPPINGS[rule])
     sources = {s.symbol for s in finding.trace if s.role == "source"}
     sinks = [s.symbol for s in finding.trace if s.role == "sink"]
     tool = finding.component.startswith("tool:")
@@ -264,6 +365,8 @@ def _map_python(finding: Finding) -> MitreAtlasMapping:
 
 def _map_supply_chain(finding: Finding, frameworks: Sequence[str]) -> MitreAtlasMapping:
     rule = finding.rule_id
+    if rule == "mcp-pkg-floating-version" and finding.detector == "package_json_analyzer":
+        return _map_static(finding, _FLOATING_VERSION)
     if rule in {"mcp-sca-vulnerable-dependency", "mcp-pkg-remote-dependency-spec"}:
         return _unmapped("This finding identifies a dependency advisory or provenance risk.", applicable=False)
     if finding.sink_span is None or finding.evidence_strength != "verified":
@@ -294,11 +397,15 @@ def _map_finding(finding: Finding, frameworks: Sequence[str]) -> MitreAtlasMappi
         return _unmapped("The Semgrep rule is outside the reviewed built-in taxonomy.")
     if finding.category == "P" and (rule in _P_RULE_SURFACES or rule == _OFFLINE_CHAIN):
         return _map_p(finding)
+    if finding.category == "P" and rule == _HIDDEN_TEXT and finding.detector == "p_surface.hidden_text":
+        return _map_hidden_text(finding)
     if finding.detector == "python_ast" and rule.startswith("mcp-py-"):
         return _map_python(finding)
     if finding.detector in {"package_json_analyzer", "sca_osv"}:
         return _map_supply_chain(finding, frameworks)
     if finding.detector == "mcp_config_analyzer" and finding.component.startswith("config:") and finding.sink_span:
+        if rule in _CONFIG_MAPPINGS:
+            return _map_static(finding, _CONFIG_MAPPINGS[rule])
         if rule == "mcp-config-launcher-risky-command" and not any(
             finding.reasoning.endswith(f": {effect}.") for effect in _DIRECT_COMMANDS
         ):

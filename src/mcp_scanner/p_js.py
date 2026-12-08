@@ -125,6 +125,9 @@ class Extractor:
         if value is None:
             self.gap("P_JS_DYNAMIC_TEXT", node, surface)
             return
+        self.emit_value(node, surface, field_path, value)
+
+    def emit_value(self, node, surface, field_path, value):
         self.result.texts.append(SurfaceText(
             self.server_id, self.component, surface, value, self.span(node),
             self.declaration, field_path=field_path,
@@ -177,18 +180,33 @@ class Extractor:
             if prop is None or self.text(prop) not in allowed:
                 self.gap("P_JS_DYNAMIC_SCHEMA", call, "input_schema_description")
                 continue
-            if self.text(prop) != "describe":
+            method = self.text(prop)
+            if method not in {"describe", "default", "literal", "enum"}:
                 continue
             args = call.child_by_field_name("arguments").named_children
             if len(args) != 1:
-                self.gap("P_JS_SCHEMA_ARGUMENTS", call, "input_schema_description")
-            else:
+                if method == "describe":
+                    self.gap("P_JS_SCHEMA_ARGUMENTS", call, "input_schema_description")
+            elif method == "describe":
                 self.emit(args[0], "input_schema_description", "schema.describe")
+            else:
+                values = args[0].named_children if method == "enum" and args[0].type == "array" else args
+                for index, argument in enumerate(values):
+                    value = self.literal(argument)
+                    if value is not None:
+                        field = f"schema.{method}" + (f"[{index}]" if method == "enum" else "")
+                        self.emit_value(argument, "input_schema_description", field, value)
         # Spread/computed schema construction is outside the literal profile.
         for child in self.walk(node):
-            if child.type in {"spread_element", "subscript_expression", "identifier"}:
-                if child.type != "identifier":
-                    self.gap("P_JS_DYNAMIC_SCHEMA", child, "input_schema_description")
+            if child.type in {"spread_element", "subscript_expression"}:
+                self.gap("P_JS_DYNAMIC_SCHEMA", child, "input_schema_description")
+            elif child.type == "pair":
+                key = child.child_by_field_name("key")
+                if key is None or key.type not in {"string", "property_identifier", "identifier"}:
+                    continue
+                name = self.literal(key) if key.type == "string" else self.text(key)
+                if name and (len(name) >= 24 or any(not (c.isalnum() or c == "_") for c in name)):
+                    self.emit_value(key, "input_schema_description", "schema.__param_name__", name)
 
     def output(self, node, surface, path="result"):
         if node.type in {"parenthesized_expression", "as_expression", "satisfies_expression"} and node.named_children:

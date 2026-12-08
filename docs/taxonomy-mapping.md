@@ -86,6 +86,36 @@ Quy ước helper dùng chung trong bảng dưới đây:
 
 ---
 
+## Pha 2 — 18 rule bổ sung cho OWASP MCP Top 10
+
+Bảng này bổ sung 17 rule của Khánh từ `f74eb7a` và rule ký tự điều khiển từ Pha 1 của Vân. `MCP06:2025` giữ tên trong JSON là **Prompt Injection via Contextual Payloads**, với tên gọi **Intent Flow Subversion** trong tài liệu khóa học.
+
+| Rule ID | OWASP primary | OWASP secondary / LLM | MITRE ATLAS | Cisco IDs phát trong report |
+|---|---|---|---|---|
+| `mcp-p-hidden-text-obfuscation` | `MCP03:2025` | `MCP06:2025`, `LLM01:2025` | `AML.T0068`, thêm `AML.T0110.000` khi component là `tool:*` và surface là `A4` | `AISubtech-11.1.2`, `AISubtech-12.1.2` |
+| `mcp-config-hardcoded-secret` | `MCP01:2025` | — | `AML.T0083` | `AITech-8.2` |
+| `mcp-config-poisoned-settings` | `MCP01:2025` | `MCP02:2025` | `AML.T0081` | `AISubtech-9.1.2` |
+| `mcp-config-unpinned-runner` | `MCP04:2025` | `LLM03:2025` | `not_applicable` | — |
+| `mcp-config-insecure-remote-url` | `MCP09:2025` | `MCP07:2025` | `AML.T0132` | `AISubtech-9.1.3` |
+| `mcp-pkg-floating-version` | `MCP04:2025` | `LLM03:2025` | `not_applicable` | — |
+| `mcp-py-sql-injection` | `MCP05:2025` | — | `pending_review` | — |
+| `mcp-js-sql-injection` | `MCP05:2025` | — | `pending_review` | — |
+| `mcp-js-path-traversal` | `MCP05:2025` | `MCP02:2025` | `not_applicable` | — |
+| `mcp-py-insecure-network-bind` | `MCP07:2025` | `MCP04:2025` | `AML.T0132` | `AISubtech-9.1.3` |
+| `mcp-js-insecure-network-bind` | `MCP07:2025` | `MCP04:2025` | `AML.T0132` | `AISubtech-9.1.3` |
+| `mcp-py-auth-verify-disabled` | `MCP07:2025` | — | `pending_review` | — |
+| `mcp-js-auth-verify-disabled` | `MCP07:2025` | — | `pending_review` | — |
+| `mcp-js-sensitive-log-output` | `MCP01:2025` | `MCP08:2025` | `pending_review` | — |
+| `mcp-py-token-passthrough` | `MCP07:2025` | — | `pending_review` | — |
+| `mcp-js-token-passthrough` | `MCP07:2025` | — | `pending_review` | — |
+| `mcp-py-audit-logging-disabled` | `MCP08:2025` | — | `not_applicable` | — |
+| `mcp-py-shared-global-context` | `MCP10:2025` | — | `pending_review` | — |
+
+- Với chín rule Semgrep trong bảng, khi vị trí khớp `TEST_PATH_RE`, cả OWASP và ATLAS đều là `pending_review`. `cisco_aitech_ids` để trống.
+- Với rule ký tự điều khiển, mapping yêu cầu detector P, vị trí nguồn, bề mặt MCP được hỗ trợ và bằng chứng ký tự ở mức `verified`. Mapping mô tả ký tự đã quan sát được. Hành vi của agent vẫn chưa được quan sát.
+- Đề xuất `AISubtech-8.2.1` cho credential trong cấu hình chờ nhóm xác nhận lại. Mã này chỉ `Training Data Exposure` theo [Cisco taxonomy reference](https://github.com/cisco-ai-defense/skill-scanner/blob/main/docs/architecture/taxonomy-reference.md). Report hiện gắn `AITech-8.2` ở cấp technique.
+- Mã tham chiếu để reviewer đối chiếu thêm gồm Cisco `AISubtech-9.1.4` cho SQL injection, `AML.T0109` cho rug pull có diff, `AML.T0091.000` cho token passthrough và `AML.T0085.002` / `AML.T0080.000` cho shared context. Các mã này chỉ xuất hiện trong tài liệu với những ca đang chờ xác minh.
+
 ## Bảng chuẩn đã xác minh cho `tactic_ids` (MITRE ATLAS `v2026.10`) & Cisco AI Security Framework Crosswalk
 
 ### Bảng `tactic_ids` đã xác minh từ `ATLAS-2026.10.yaml` (`f56c146`)
@@ -101,6 +131,10 @@ Trong `ATLAS-2026.10.yaml` định dạng v6.1.0, quan hệ technique → tactic
 | `AML.T0110.002` | `Runtime Response` | `["AML.TA0006"]` | Persistence |
 | `AML.T0050` | `Command and Scripting Interpreter` | `["AML.TA0005"]` | Execution |
 | `AML.T0086` | `Exfiltration via AI Agent Tool Invocation` | `["AML.TA0010"]` | Exfiltration |
+| `AML.T0068` | `LLM Prompt Obfuscation` | `["AML.TA0007"]` | Defense Evasion |
+| `AML.T0081` | `Modify AI Agent Configuration` | `["AML.TA0006", "AML.TA0007"]` | Persistence, Defense Evasion |
+| `AML.T0083` | `Credentials from AI Agent Configuration` | `["AML.TA0013"]` | Credential Access |
+| `AML.T0132` | `Misconfigured or Publicly Exposed AI Services` | `["AML.TA0004"]` | Initial Access |
 | `AML.T0025` | `Exfiltration via Cyber Means` *(tham chiếu)* | `["AML.TA0010"]` | Exfiltration |
 | `AML.T0010.005` | `AI Agent Tool` *(con của `AML.T0010`)* | `["AML.TA0004"]` | Initial Access |
 | `AML.T0010.001` | `Software` *(con của `AML.T0010`)* | `["AML.TA0004"]` | Initial Access |
@@ -123,6 +157,9 @@ Theo cổng chính thức `https://learn-cloudsecurity.cisco.com/ai-security-fra
 | `AITech-9.3` | Dependency / Plugin Compromise | `OB-009` | `supply_chain` (`MCP04:2025`, `AML.T0010*`) |
 | `AISubtech-9.3.1` | Malicious Package / Tool Injection | `OB-009` | 4 lifecycle execution hooks (`MCP04:2025`, `AML.T0010.005`/`001`) |
 | `AISubtech-9.3.3` | Dependency Replacement / Rug Pull | `OB-009` | Tham chiếu cho snapshot diff / rug-pull monitoring (`V3.2`) |
+| `AISubtech-9.1.2` | Unauthorized or Unsolicited System Access | `OB-009` | Agent configuration có thể bị điều hướng hoặc làm yếu kiểm soát |
+| `AISubtech-9.1.3` | Unauthorized or Unsolicited Network Access | `OB-009` | Cấu hình kết nối hoặc lớp mạng có nguy cơ phơi bày dịch vụ MCP |
+| `AISubtech-11.1.2` | Tool-Scoped Evasion | `OB-011` | Tham chiếu cho ký tự điều khiển ẩn trong nội dung MCP |
 
 > **Quy tắc chống bịa mã Cisco:** Chỉ dùng đúng các mã đã kiểm chứng trong bảng trên; **tuyệt đối không tự suy diễn hoặc bịa thêm mã `AITech-*`/`AISubtech-*` ngoài bảng**. Với mọi finding có `mitre_atlas_mapping.status in {"pending_review", "not_applicable"}` hoặc chưa có mã Cisco khớp rõ ràng, luôn để `cisco_aitech_ids: []`.
 

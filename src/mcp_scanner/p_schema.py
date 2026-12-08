@@ -145,6 +145,33 @@ class _SchemaExtractor:
                 fields[node.target.id] = parsed, node
         return fields
 
+    def emit_schema_text(self, context, field_path, value, span, limitations=()):
+        self.result.texts.append(SurfaceText(
+            server_id=context["server_id"], component=context["component"],
+            surface_kind="input_schema_description", text=value, content_span=span,
+            declaration_span=context["declaration"],
+            trace=[TraceStep("artifact", span, symbol=f"input field: {field_path}")],
+            field_path=field_path, limitations=list(limitations),
+        ))
+
+    def optional_schema_text(self, parsed, node, context, field_path, *, repeated=False):
+        self.tick()
+        identity = context["server_id"], context["component"]
+        self.result.texts = [
+            item for item in self.result.texts
+            if (item.server_id, item.component) != identity
+            or not (item.field_path == field_path or (item.field_path or "").startswith(field_path + "["))
+        ]
+        if node is None:
+            return
+        values = node.elts if repeated and isinstance(node, (ast.List, ast.Tuple)) else (node,)
+        for index, expression in enumerate(values):
+            self.tick()
+            value = self.static.expression_text(parsed.module.path, expression)
+            if isinstance(value, StaticText):
+                path = f"{field_path}[{index}]" if repeated else field_path
+                self.emit_schema_text(context, path, value.value, value.span, value.limitations)
+
     def field_description(self, parsed, call, context, field_path):
         self.tick()
         if self.resolve(parsed, call.func) != "pydantic.Field":
@@ -152,6 +179,15 @@ class _SchemaExtractor:
             return
         description = next((kw.value for kw in call.keywords if kw.arg == "description"), None)
         unpacked = any(kw.arg is None for kw in call.keywords)
+        keywords = {kw.arg: kw.value for kw in call.keywords}
+        if call.args:
+            keywords.setdefault("default", call.args[0])
+        for key in ("default", "title", "examples"):
+            if key in keywords or unpacked or (key == "default" and "default_factory" in keywords):
+                self.optional_schema_text(
+                    parsed, None if unpacked else keywords.get(key), context,
+                    f"{field_path}.__{key}__", repeated=key == "examples",
+                )
         if description is None and not unpacked:
             return
         # Later Field metadata overrides the same field's earlier description.
@@ -170,14 +206,7 @@ class _SchemaExtractor:
         if not isinstance(value,StaticText):
             self.problem("P_SCHEMA_DYNAMIC_DESCRIPTION", parsed.module, description)
             return
-        span = value.span
-        self.result.texts.append(SurfaceText(
-            server_id=context["server_id"], component=context["component"],
-            surface_kind="input_schema_description", text=value.value,
-            content_span=span, declaration_span=context["declaration"],
-            trace=[TraceStep("artifact", span, symbol=f"input field: {field_path}")],
-            field_path=field_path, limitations=list(value.limitations),
-        ))
+        self.emit_schema_text(context, field_path, value.value, value.span, value.limitations)
 
     def annotation(self, parsed, node, context, field_path, active):
         self.tick()
@@ -215,7 +244,11 @@ class _SchemaExtractor:
             elif origin in _CONTAINERS:
                 for argument in arguments:
                     self.annotation(parsed, argument, context, field_path, active)
-            elif origin not in {"typing.Literal", "typing_extensions.Literal"}:
+            elif origin in {"typing.Literal", "typing_extensions.Literal"}:
+                self.optional_schema_text(
+                    parsed, node.slice, context, f"{field_path}.__enum__", repeated=True,
+                )
+            else:
                 self.problem("P_SCHEMA_UNRESOLVED_TYPE", parsed.module, node)
             return
         if not isinstance(node, (ast.Name, ast.Attribute)):
@@ -263,8 +296,13 @@ class _SchemaExtractor:
             for field_name, (field_module, field_node) in self.fields(owner, owner.classes[name], set()).items():
                 path = f"{field_path}.{field_name}"
                 self.annotation(field_module, field_node.annotation, context, path, active | {key})
+                if len(field_name) >= 24:
+                    self.emit_schema_text(context, f"{path}.__param_name__", field_name,
+                                          location(field_module.module.path, field_node.target))
                 if isinstance(field_node.value, ast.Call):
                     self.field_description(field_module, field_node.value, context, path)
+                elif field_node.value is not None:
+                    self.optional_schema_text(field_module, field_node.value, context, f"{path}.__default__")
         else:
             self.problem("P_SCHEMA_UNRESOLVED_TYPE", parsed.module, node)
 
@@ -299,9 +337,14 @@ class _SchemaExtractor:
                             self.problem("P_SCHEMA_UNANNOTATED_PARAMETER", parsed.module, arg)
                         else:
                             self.annotation(parsed, arg.annotation, context, arg.arg, set())
+                        if len(arg.arg) >= 24:
+                            self.emit_schema_text(context, f"{arg.arg}.__param_name__", arg.arg,
+                                                  location(parsed.module.path, arg))
                         default = defaults.get(arg.arg)
                         if isinstance(default, ast.Call):
                             self.field_description(parsed, default, context, arg.arg)
+                        elif default is not None:
+                            self.optional_schema_text(parsed, default, context, f"{arg.arg}.__default__")
                     if fn.args.vararg or fn.args.kwarg:
                         self.problem("P_SCHEMA_VARIADIC_PARAMETER", parsed.module, fn)
                 extract_lowlevel_input_schema_descriptions(self, server, self.result)

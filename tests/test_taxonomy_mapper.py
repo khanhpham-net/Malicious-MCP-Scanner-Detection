@@ -217,6 +217,75 @@ def test_launcher_keeps_existing_owasp_and_maps_only_interpreter_execution(rule,
     assert mapped(original, code, technique).owasp_mapping == existing
 
 
+@pytest.mark.parametrize("rule,detector,primary,secondary,llm,atlas,tactics,cisco", [
+    ("mcp-config-hardcoded-secret", "mcp_config_analyzer", 1, (), None,
+     "AML.T0083", ("AML.TA0013",), ("AITech-8.2",)),
+    ("mcp-config-poisoned-settings", "mcp_config_analyzer", 1, (2,), None,
+     "AML.T0081", ("AML.TA0006", "AML.TA0007"), ("AISubtech-9.1.2",)),
+    ("mcp-config-unpinned-runner", "mcp_config_analyzer", 4, (), "LLM03:2025",
+     "not_applicable", (), ()),
+    ("mcp-config-insecure-remote-url", "mcp_config_analyzer", 9, (7,), None,
+     "AML.T0132", ("AML.TA0004",), ("AISubtech-9.1.3",)),
+    ("mcp-pkg-floating-version", "package_json_analyzer", 4, (), "LLM03:2025",
+     "not_applicable", (), ()),
+    ("mcp-py-sql-injection", "semgrep_ce", 5, (), None, "pending_review", (), ()),
+    ("mcp-js-sql-injection", "semgrep_ce", 5, (), None, "pending_review", (), ()),
+    ("mcp-js-path-traversal", "semgrep_ce", 5, (2,), None, "not_applicable", (), ()),
+    ("mcp-py-insecure-network-bind", "semgrep_ce", 7, (4,), None,
+     "AML.T0132", ("AML.TA0004",), ("AISubtech-9.1.3",)),
+    ("mcp-js-insecure-network-bind", "semgrep_ce", 7, (4,), None,
+     "AML.T0132", ("AML.TA0004",), ("AISubtech-9.1.3",)),
+    ("mcp-py-auth-verify-disabled", "semgrep_ce", 7, (), None, "pending_review", (), ()),
+    ("mcp-js-auth-verify-disabled", "semgrep_ce", 7, (), None, "pending_review", (), ()),
+    ("mcp-js-sensitive-log-output", "semgrep_ce", 1, (8,), None, "pending_review", (), ()),
+    ("mcp-js-token-passthrough", "semgrep_ce", 7, (), None, "pending_review", (), ()),
+    ("mcp-py-token-passthrough", "python_ast", 7, (), None, "pending_review", (), ()),
+    ("mcp-py-audit-logging-disabled", "python_ast", 8, (), None, "not_applicable", (), ()),
+    ("mcp-py-shared-global-context", "python_ast", 10, (), None, "pending_review", (), ()),
+])
+def test_phase_two_static_mappings(rule, detector, primary, secondary, llm, atlas, tactics, cisco):
+    original = finding(rule, detector=detector, component="config:fixture" if rule.startswith("mcp-config-")
+                       else "tool:inspect", owasp_mapping=SUPPLY if llm else OwaspMapping())
+    technique = atlas if tactics else None
+    result = mapped(original, f"MCP{primary:02}:2025", technique)
+    assert result.owasp_mapping.secondary_ids == tuple(f"MCP{risk:02}:2025" for risk in secondary)
+    assert result.owasp_mapping.llm_top10_ids == ((llm,) if llm else ())
+    assert result.mitre_atlas_mapping.status == ("mapped" if technique else atlas)
+    assert result.mitre_atlas_mapping.tactic_ids == tactics
+    assert result.mitre_atlas_mapping.cisco_aitech_ids == cisco
+    if detector == "semgrep_ce":
+        test_path = replace(original, sink_span=SourceSpan(r"tests\fixture.py", 1),
+                            owasp_mapping=result.owasp_mapping)
+        review = mapped(test_path, None, None)
+        assert review.owasp_mapping.status == "pending_review"
+        assert review.owasp_mapping.secondary_ids == ()
+        assert review.mitre_atlas_mapping.status == "pending_review"
+        assert review.mitre_atlas_mapping.cisco_aitech_ids == ()
+
+
+@pytest.mark.parametrize("surface,component,secondary", [
+    ("A4", "tool:inspect", ("AML.T0110.000",)),
+    ("A6", "tool:inspect", ()),
+    ("A9", "resource:read", ()),
+])
+def test_phase_two_hidden_text_surface_mapping(surface, component, secondary):
+    original = finding("mcp-p-hidden-text-obfuscation", detector="p_surface.hidden_text",
+                       category="P", evidence_strength="verified", mcp_surface=surface,
+                       component=component)
+    result = mapped(original, "MCP03:2025", "AML.T0068")
+    assert result.owasp_mapping.secondary_ids == ("MCP06:2025",)
+    assert result.owasp_mapping.llm_top10_ids == ("LLM01:2025",)
+    assert result.mitre_atlas_mapping.tactic_ids == ("AML.TA0007",)
+    assert result.mitre_atlas_mapping.secondary_technique_ids == secondary
+    assert result.mitre_atlas_mapping.cisco_aitech_ids == ("AISubtech-11.1.2", "AISubtech-12.1.2")
+
+    for incomplete in (replace(original, sink_span=None), replace(original, evidence_strength="heuristic_only"),
+                       replace(original, detector="external"), replace(original, mcp_surface="A3")):
+        review = mapped(incomplete, None, None)
+        assert review.mitre_atlas_mapping.status == "pending_review"
+        assert review.mitre_atlas_mapping.cisco_aitech_ids == ()
+
+
 def test_stage5_counts_and_report_invariants(tmp_path):
     (tmp_path / "server.py").write_text(
         "from mcp.server.fastmcp import FastMCP\n"

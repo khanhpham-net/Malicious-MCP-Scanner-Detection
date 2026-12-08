@@ -485,6 +485,25 @@ def _extract_json_schema_dict(
                         field_path=fp,
                         limitations=limits,
                     ))
+            elif key_txt in {"default", "title", "examples", "enum"}:
+                repeated = key_txt in {"examples", "enum"}
+                items = resolved_val.elts if repeated and isinstance(resolved_val, (ast.List, ast.Tuple)) else ()
+                if not repeated:
+                    items = (resolved_val,)
+                for index, item in enumerate(items):
+                    ctx.tick()
+                    value, span, dynamic = ctx.resolve_text(mod, item, local_assigns, local_aliases)
+                    if value is not None and not dynamic:
+                        fp = f"{field_path or '__schema__'}.__{key_txt}__"
+                        if repeated:
+                            fp += f"[{index}]"
+                        result.texts.append(SurfaceText(
+                            server_id=context["server_id"], component=context["component"],
+                            surface_kind="input_schema_description", text=value, content_span=span,
+                            declaration_span=context["declaration"],
+                            trace=[TraceStep("artifact", span, symbol=f"low-level input field: {fp}")],
+                            field_path=fp,
+                        ))
             elif key_txt == "properties":
                 if isinstance(resolved_val, ast.Dict):
                     for prop_k, prop_v in zip(resolved_val.keys, resolved_val.values):
@@ -507,6 +526,14 @@ def _extract_json_schema_dict(
                             continue
                         sub = _unwrap_assign(prop_v, local_assigns)
                         next_fp = f"{field_path}.{prop_name}" if field_path else prop_name
+                        if len(prop_name) >= 24 or any(not (c.isalnum() or c == "_") for c in prop_name):
+                            span = location(mod.path, prop_k)
+                            result.texts.append(SurfaceText(
+                                server_id=context["server_id"], component=context["component"],
+                                surface_kind="input_schema_description", text=prop_name,
+                                content_span=span, declaration_span=context["declaration"],
+                                field_path=f"{next_fp}.__param_name__",
+                            ))
                         if isinstance(sub, ast.Dict):
                             _extract_json_schema_dict(
                                 ctx, mod, sub, local_assigns, local_aliases, context,
