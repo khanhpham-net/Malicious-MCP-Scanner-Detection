@@ -87,13 +87,12 @@ Use `--no-color` for plain terminal output.
   composition analysis (SCA) checks pinned dependencies against a local advisory
   snapshot.
 - **Stage 5 taxonomy mapping & Trust Score** deterministically maps deduplicated
-  findings across 97 built-in rules (80 existing rules mapped to **OWASP MCP Top
-  10:2025**, **OWASP LLM Top 10:2025**, **MITRE ATLAS `v2026.10`**, and the
-  **Cisco AI Security Framework** crosswalk per the
-  [taxonomy specification](docs/taxonomy-mapping.md), plus 17 new static rules
-  directly mapped across all 10 categories `MCP01:2025`–`MCP10:2025`, with
-  MITRE ATLAS/Cisco crosswalk enrichment for the new rules tracked separately),
-  alongside a 0–100 review-priority Trust Score and Executive Summary Top 5.
+  findings across 98 built-in rules (80 baseline rules + 17 new static OWASP
+  rules + `mcp-p-hidden-text-obfuscation`) to **OWASP MCP Top 10:2025**,
+  **OWASP LLM Top 10:2025**, **MITRE ATLAS `v2026.10`**, and the **Cisco AI
+  Security Framework** crosswalk per the
+  [taxonomy specification](docs/taxonomy-mapping.md), alongside a 0–100
+  review-priority Trust Score and Executive Summary Top 5.
 
 ### OWASP Top 10 for MCP (2025) static rules
 
@@ -126,12 +125,16 @@ produce a `partial` report even when MAC has actionable findings.
 ## Reports and automation
 
 `mac scan` displays text by default and only saves a file when requested.
-`mcp-scanner scan` emits JSON by default. Use `--output` to save JSON and
-`--format text` or `--format json` to select terminal output.
+`mcp-scanner scan` emits JSON by default. Use `--output` to save the report to a
+file and `--format text`, `--format json`, or `--format markdown` to select
+terminal or file output (`--format markdown` applies to single-snapshot scans;
+interactive `mac` also offers `[M] Save Markdown`).
 
 ```sh
 mac scan ./snapshot --details --output report.json
+mac scan ./snapshot --format markdown --output report.md
 mcp-scanner scan ./snapshot --output report.json
+mcp-scanner scan ./snapshot --format markdown --output report.md
 mcp-scanner scan ./collection --batch --output batch.json
 ```
 

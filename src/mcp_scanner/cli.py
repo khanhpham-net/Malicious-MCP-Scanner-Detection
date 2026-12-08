@@ -11,6 +11,7 @@ from pathlib import Path
 from . import __version__
 from .discovery import DiscoveryError, discover, write_discovery
 from .inventory import InventoryError, collect, write_inventory
+from .markdown_exporter import export_report_markdown
 from .models import INPUT_KINDS
 from .scanner import DEFAULT_BUDGET_CUTOFF_SECONDS, DEFAULT_HARD_TIMEOUT_SECONDS, run_scan
 from .semgrep_adapter import scan_code
@@ -78,13 +79,13 @@ def build_parser(
         "--output",
         metavar="PATH",
         type=Path,
-        help="write canonical v1.0 JSON report to file",
+        help="write scan report to file (v1.0 JSON by default, or Markdown when --format markdown)",
     )
     scan.add_argument(
         "--format",
-        choices=["json", "text"],
+        choices=["json", "text", "markdown"],
         default=default_format,
-        help=f"terminal output format (default: {default_format})",
+        help=f"output format (default: {default_format})",
     )
     scan.add_argument(
         "--details",
@@ -317,6 +318,8 @@ def _execute_scan_command(
         else ([], [])
     )
     if subtargets or force_batch:
+        if output_format == "markdown":
+            parser.error("--format markdown is supported for single-snapshot scans only (use --single or omit --batch)")
         if output_format == "text":
             render_banner(no_color=no_color)
         batch_data = run_batch_scan(
@@ -395,12 +398,17 @@ def _execute_scan_command(
         on_stage=progress_cb,
     )
 
-    rendered_json = report.to_json()
-    if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(rendered_json, encoding="utf-8")
-
-    if output_format == "text":
+    if output_format == "markdown":
+        rendered_markdown = export_report_markdown(report)
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(rendered_markdown, encoding="utf-8")
+        else:
+            print(rendered_markdown, end="")
+    elif output_format == "text":
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(report.to_json(), encoding="utf-8")
         render_scan_summary(
             report,
             no_color=no_color,
@@ -410,7 +418,11 @@ def _execute_scan_command(
         if getattr(args, "details", False):
             render_scan_details(report, no_color=no_color)
     else:
-        if args.output is None:
+        rendered_json = report.to_json()
+        if args.output is not None:
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            args.output.write_text(rendered_json, encoding="utf-8")
+        else:
             print(rendered_json, end="")
 
     return int(report.exit_code if report.exit_code is not None else 2)

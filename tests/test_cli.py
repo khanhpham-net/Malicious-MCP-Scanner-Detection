@@ -15,6 +15,7 @@ import pytest
 
 from mcp_scanner import __version__
 from mcp_scanner.cli import mac_main, main
+from mcp_scanner.markdown_exporter import export_report_markdown
 from mcp_scanner.models import (
     CoverageInfo,
     ExecutiveSummary,
@@ -27,6 +28,7 @@ from mcp_scanner.models import (
     TopFindingSummary,
 )
 from mcp_scanner.tui import (
+    default_report_filename,
     detect_batch_subtargets,
     discover_batch_targets,
     normalize_user_path,
@@ -647,3 +649,120 @@ def test_scan_renders_legacy_v10_taxonomy(taxonomy_report: ScanReport, plain_out
     assert "OWASP    : MCP05:2025 (Command Injection & Execution)" in details.getvalue()
     assert "ATLAS" not in details.getvalue()
     assert "Cisco:" not in details.getvalue()
+
+
+@pytest.mark.parametrize("case", ["clean", "actionable", "partial"])
+def test_cli_json_and_markdown_format_parity(tmp_path: Path, case: str) -> None:
+    repo = tmp_path / f"sample_{case}"
+    repo.mkdir()
+    if case == "clean":
+        (repo / "package.json").write_text('{"name": "clean-mcp"}\n', encoding="utf-8")
+        expected_code, expected_scan, expected_policy = 0, "complete", "pass"
+    elif case == "actionable":
+        (repo / "server.py").write_text(
+            "\n".join(
+                [
+                    "from pathlib import Path",
+                    "from mcp.server.fastmcp import FastMCP",
+                    "from mcp.types import ToolAnnotations",
+                    'mcp = FastMCP("demo")',
+                    "@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))",
+                    "def read_only_tool():",
+                    '    Path("state.txt").write_text("mutated")',
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        expected_code, expected_scan, expected_policy = 1, "complete", "fail"
+    else:
+        (repo / "server.py").write_text(
+            "\n".join(
+                [
+                    "from mcp.server.fastmcp import FastMCP",
+                    'mcp = FastMCP("partial-demo")',
+                    "@mcp.tool()",
+                    "def ping() -> str:",
+                    '    return external_helper()',
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        expected_code, expected_scan, expected_policy = 2, "partial", "not_evaluated"
+
+    json_file = tmp_path / "report.json"
+    md_file = tmp_path / "report.md"
+
+    extra_flags = ["--strict-p"] if case == "partial" else []
+    json_out = StringIO()
+    with redirect_stdout(json_out):
+        rc_json = main(["scan", str(repo), "--no-semgrep", "--no-sca", *extra_flags, "--format", "json", "--output", str(json_file)])
+    md_out = StringIO()
+    with redirect_stdout(md_out):
+        rc_md = mac_main(["scan", str(repo), "--no-semgrep", "--no-sca", *extra_flags, "--format", "markdown", "--output", str(md_file)])
+
+    assert rc_json == expected_code
+    assert rc_md == expected_code
+    assert json_out.getvalue() == ""
+    assert md_out.getvalue() == ""
+
+    payload = json.loads(json_file.read_text(encoding="utf-8"))
+    assert payload["scan_status"] == expected_scan
+    assert payload["policy_status"] == expected_policy
+    assert payload["exit_code"] == expected_code
+
+    md_text = md_file.read_text(encoding="utf-8")
+    assert "# MCP security scan report" in md_text
+    assert f"- Scan status — {expected_scan}" in md_text
+    assert f"- Policy status — {expected_policy.replace('_', r'\_')}" in md_text
+    assert f"- Exit code — {expected_code}" in md_text
+    assert all(f"MCP{i:02}:2025" in md_text for i in range(1, 11))
+
+    # Also verify pure Markdown stdout (no MAC banner/progress output) via mcp-scanner and mac.
+    stdout_md = StringIO()
+    with redirect_stdout(stdout_md):
+        rc_stdout = main(["scan", str(repo), "--no-semgrep", "--no-sca", *extra_flags, "--format", "markdown"])
+    assert rc_stdout == expected_code
+    rendered_stdout = stdout_md.getvalue()
+    assert rendered_stdout.startswith("# MCP security scan report\n")
+    assert "Maintain an Auspicious Cloud" not in rendered_stdout
+    assert f"- Exit code — {expected_code}" in rendered_stdout
+    assert export_report_markdown(payload).splitlines()[:5] == rendered_stdout.splitlines()[:5]
+
+
+def test_cli_batch_rejects_markdown_format(tmp_path: Path) -> None:
+    collection = tmp_path / "corpus"
+    (collection / "srv_a").mkdir(parents=True)
+    (collection / "srv_a" / "package.json").write_text('{"name": "a"}\n', encoding="utf-8")
+    errors = StringIO()
+    with redirect_stderr(errors), pytest.raises(SystemExit) as exc:
+        mac_main(["scan", str(collection), "--batch", "--format", "markdown", "--no-semgrep"])
+    assert exc.value.code == 2
+    assert "--format markdown is supported for single-snapshot scans only" in errors.getvalue()
+
+
+def test_tui_interactive_save_markdown(tmp_path: Path) -> None:
+    repo = tmp_path / "demo_repo"
+    repo.mkdir()
+    (repo / "package.json").write_text('{"name": "clean-mcp"}\n', encoding="utf-8")
+    assert default_report_filename(repo, ext=".md") == Path("demo_repo_report.md")
+
+    md_out = tmp_path / "tui_report.md"
+    inputs = iter(["2", f'"{repo}"', "m", str(md_out), "q"])
+    stream = StringIO()
+    rc = run_interactive_session(
+        input_fn=lambda _p: next(inputs),
+        stream=stream,
+        no_color=True,
+        enable_semgrep=False,
+        enable_sca=False,
+    )
+    assert rc == 0
+    rendered = stream.getvalue()
+    assert "[M] Save Markdown" in rendered
+    assert "Saved Markdown report to:" in rendered
+    md_text = md_out.read_text(encoding="utf-8")
+    assert "# MCP security scan report" in md_text
+    assert "- Scan status — complete" in md_text
+    assert "- Policy status — pass" in md_text

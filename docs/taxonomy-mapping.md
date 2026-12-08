@@ -113,7 +113,7 @@ Bảng này bổ sung 17 rule của Khánh từ `f74eb7a` và rule ký tự đi�
 
 - Với chín rule Semgrep trong bảng, khi vị trí khớp `TEST_PATH_RE`, cả OWASP và ATLAS đều là `pending_review`. `cisco_aitech_ids` để trống.
 - Với rule ký tự điều khiển, mapping yêu cầu detector P, vị trí nguồn, bề mặt MCP được hỗ trợ và bằng chứng ký tự ở mức `verified`. Mapping mô tả ký tự đã quan sát được. Hành vi của agent vẫn chưa được quan sát.
-- Đề xuất `AISubtech-8.2.1` cho credential trong cấu hình chờ nhóm xác nhận lại. Mã này chỉ `Training Data Exposure` theo [Cisco taxonomy reference](https://github.com/cisco-ai-defense/skill-scanner/blob/main/docs/architecture/taxonomy-reference.md). Report hiện gắn `AITech-8.2` ở cấp technique.
+- Đã xác nhận không dùng `AISubtech-8.2.1` cho credential trong cấu hình: theo Cisco Integrated AI Security and Safety Framework ([Cisco taxonomy reference](https://github.com/cisco-ai-defense/skill-scanner/blob/main/docs/architecture/taxonomy-reference.md)), `AISubtech-8.2.1` chỉ *Training Data Exposure* (rò rỉ dữ liệu huấn luyện), không phải secret cấu hình. Report giữ nguyên `AITech-8.2` ở cấp technique kèm `AML.T0083`.
 - Mã tham chiếu để reviewer đối chiếu thêm gồm Cisco `AISubtech-9.1.4` cho SQL injection, `AML.T0109` cho rug pull có diff, `AML.T0091.000` cho token passthrough và `AML.T0085.002` / `AML.T0080.000` cho shared context. Các mã này chỉ xuất hiện trong tài liệu với những ca đang chờ xác minh.
 
 ## Bảng chuẩn đã xác minh cho `tactic_ids` (MITRE ATLAS `v2026.10`) & Cisco AI Security Framework Crosswalk

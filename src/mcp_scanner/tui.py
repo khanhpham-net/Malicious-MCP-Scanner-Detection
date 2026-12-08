@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from . import __version__
+from .markdown_exporter import export_report_markdown
 from .models import Finding, ScanReport, utc_now_iso
 from .scanner import run_scan
 from .source_inventory import IGNORED_DIRS, _is_link_or_junction
@@ -101,8 +102,8 @@ def normalize_user_path(raw: str) -> Path:
     return Path(cleaned).expanduser()
 
 
-def default_report_filename(target: Path, *, is_batch: bool = False) -> Path:
-    """Generate a friendly default JSON report filename from the scan target."""
+def default_report_filename(target: Path, *, is_batch: bool = False, ext: str = ".json") -> Path:
+    """Generate a friendly default report filename from the scan target."""
     try:
         resolved = target.resolve()
         base = resolved.stem if resolved.is_file() else resolved.name
@@ -111,7 +112,7 @@ def default_report_filename(target: Path, *, is_batch: bool = False) -> Path:
     safe = "".join(ch if (ch.isalnum() or ch in "-_.") else "_" for ch in base).strip("_.")
     if not safe:
         safe = "scan"
-    suffix = "_batch_report.json" if is_batch else "_report.json"
+    suffix = f"_batch_report{ext}" if is_batch else f"_report{ext}"
     return Path(f"{safe}{suffix}")
 
 
@@ -957,6 +958,7 @@ def render_scan_summary(
             console.print(
                 "  [bold #c084fc]\\[D][/bold #c084fc] Details   "
                 "[bold #c084fc]\\[S][/bold #c084fc] Save JSON   "
+                "[bold #c084fc]\\[M][/bold #c084fc] Save Markdown   "
                 "[bold #c084fc]\\[N][/bold #c084fc] New Scan   "
                 "[bold #c084fc]\\[Q][/bold #c084fc] Quit"
             )
@@ -993,7 +995,7 @@ def render_scan_summary(
         if saved_path is not None:
             out.write(f"{rule_line}\n  Saved JSON report: {saved_path}\n")
         if show_action_bar:
-            out.write(f"{rule_line}\n  [D] Details   [S] Save JSON   [N] New Scan   [Q] Quit\n")
+            out.write(f"{rule_line}\n  [D] Details   [S] Save JSON   [M] Save Markdown   [N] New Scan   [Q] Quit\n")
         out.flush()
 
 
@@ -1317,10 +1319,10 @@ def run_interactive_session(
             show_action_bar=True,
         )
 
-        # Post-scan action loop: [D] Details / [S] Save JSON / [N] New Scan / [Q] Quit
+        # Post-scan action loop: [D] Details / [S] Save JSON / [M] Save Markdown / [N] New Scan / [Q] Quit
         while True:
             try:
-                action = input_fn("mac [D/S/N/Q] > ").strip().lower()
+                action = input_fn("mac [D/S/M/N/Q] > ").strip().lower()
             except (EOFError, KeyboardInterrupt):
                 return last_exit_code
 
@@ -1351,7 +1353,27 @@ def run_interactive_session(
                         f"  Failed to save JSON report: {error}",
                     )
                 continue
+            if action in {"m", "md", "markdown"}:
+                suggested = default_report_filename(target_path, ext=".md")
+                try:
+                    raw_out = input_fn(f"Save Markdown path [{suggested}]: ").strip()
+                except (EOFError, KeyboardInterrupt):
+                    return last_exit_code
+                out_path = normalize_user_path(raw_out) if raw_out else suggested
+                try:
+                    out_path.parent.mkdir(parents=True, exist_ok=True)
+                    out_path.write_text(export_report_markdown(report), encoding="utf-8")
+                    _print(
+                        f"  [bold green]Saved Markdown report to:[/bold green] {out_path}",
+                        f"  Saved Markdown report to: {out_path}",
+                    )
+                except OSError as error:
+                    _print(
+                        f"  [bold red]Failed to save Markdown report:[/bold red] {error}",
+                        f"  Failed to save Markdown report: {error}",
+                    )
+                continue
             _print(
-                "  [yellow]Choose \\[D] Details, \\[S] Save JSON, \\[N] New Scan, or \\[Q] Quit.[/yellow]",
-                "  Choose [D] Details, [S] Save JSON, [N] New Scan, or [Q] Quit.",
+                "  [yellow]Choose \\[D] Details, \\[S] Save JSON, \\[M] Save Markdown, \\[N] New Scan, or \\[Q] Quit.[/yellow]",
+                "  Choose [D] Details, [S] Save JSON, [M] Save Markdown, [N] New Scan, or [Q] Quit.",
             )
