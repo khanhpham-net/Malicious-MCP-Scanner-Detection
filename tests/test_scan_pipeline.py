@@ -960,14 +960,24 @@ class ScanPipelineTests(unittest.TestCase):
             self.assertIsNone(by_rule[legacy_id].owasp_mapping.primary_id)
         self.assertEqual(by_rule["mcp-js-sensitive-fs-capability"].owasp_mapping.status, "not_applicable")
 
-        # Post-taxonomy_mapper keeps new OWASP mappings untouched and populates legacy ones
+        # The mapper preserves the adapter's OWASP IDs and adds reviewed ATLAS metadata.
         enriched = {f.rule_id: f for f in apply_taxonomy_mappings(sg_res.findings, frameworks=())}
+        exposed_service_rules = {"mcp-py-insecure-network-bind", "mcp-js-insecure-network-bind"}
         for rule_id, (_p, _sev, _cat, _kind, _surf, _bclass, _cwes, oid, oname, osec) in expected_new.items():
             self.assertEqual(enriched[rule_id].owasp_mapping.status, "mapped")
             self.assertEqual(enriched[rule_id].owasp_mapping.primary_id, oid)
             self.assertEqual(enriched[rule_id].owasp_mapping.primary_name, oname)
             self.assertEqual(enriched[rule_id].owasp_mapping.secondary_ids, osec)
-            self.assertEqual(enriched[rule_id].mitre_atlas_mapping.status, "pending_review")
+            atlas = enriched[rule_id].mitre_atlas_mapping
+            if rule_id in exposed_service_rules:
+                self.assertEqual(atlas.status, "mapped")
+                self.assertEqual(atlas.primary_technique_id, "AML.T0132")
+                self.assertEqual(atlas.tactic_ids, ("AML.TA0004",))
+                self.assertEqual(atlas.cisco_aitech_ids, ("AISubtech-9.1.3",))
+            else:
+                self.assertEqual(atlas.status, "not_applicable" if rule_id == "mcp-js-path-traversal"
+                                 else "pending_review")
+                self.assertEqual(atlas.cisco_aitech_ids, ())
         self.assertEqual(enriched["mcp-shell-input"].owasp_mapping.primary_id, "MCP05:2025")
         self.assertEqual(enriched["mcp-js-child-process-exec"].owasp_mapping.primary_id, "MCP05:2025")
         self.assertEqual(enriched["mcp-js-sensitive-fs-capability"].owasp_mapping.status, "not_applicable")

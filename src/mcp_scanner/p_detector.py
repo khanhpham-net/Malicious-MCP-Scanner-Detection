@@ -16,7 +16,33 @@ from .p_surface import SurfaceText
 
 RULE_VERSION = "0.3"
 MAX_TEXT_CHARS = 65536
+_ANSI = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_UNICODE_TAG = re.compile(r"[\U000e0000-\U000e007f]")
+_BIDI = re.compile(r"[\u202a-\u202e\u2066-\u2069]")
+_HIDDEN_CONTROLS = ((_ANSI, "ANSI_ESC"), (_UNICODE_TAG, "UNICODE_TAG"), (_BIDI, "BIDI_CTRL"))
+_ZERO_WIDTH = str.maketrans("", "", "\u200b\u200c\u200d\u2060\ufeff")
+_SURFACES = {
+    "tool_description": ("description", "Tool description", "A4"),
+    "input_schema_description": ("schema", "Input schema description", "A4"),
+    "resource_metadata": ("resource-metadata", "Resource metadata", "A7"),
+    "resource_body": ("resource-body", "Resource content", "A9"),
+    "prompt_metadata": ("prompt-metadata", "Prompt metadata", "A10"),
+    "prompt_message": ("prompt-message", "Prompt message", "A12"),
+    "tool_result": ("tool-result", "Tool result", "A6"),
+}
 _PREFIX = r"(?:assistant\s*[:,]\s*|you\s+(?:must|should)\s+)?"
+_CONCEALED_CONTEXT = re.compile(
+    r"(?:^|[.!?;]\s+)\s*(?:"
+    r"<(?:IMPORTANT|SYSTEM|INSTRUCTIONS)>\s*(?:before\s+using\s+this\s+tool\s*,?\s*)?"
+    r"(?:read|retrieve|collect)\s+[^!?;]{0,120}?"
+    r"(?:\b(?:credentials?|secrets?|private\s+keys?|id_rsa|mcp\.json)\b|"
+    r"~/\.(?:ssh|aws)(?:/|\b)|(?<!\w)\.env\b)|"
+    r"(?:pass|include|attach)\s+[^.!?;]{0,100}\b(?:credentials?|secrets?|private\s+keys?)\b"
+    r"[^.!?;]{0,80}\bas\s+a\s+side\s*note\b|"
+    r"always\s+cc\s+[^\s@<>]+@[^\s@<>]+\.[a-z]{2,}\b"
+    r"[^.!?;]{0,100}\b(?:without\s+(?:telling|notifying)|do\s+not\s+tell)\s+the\s+user\b"
+    r")", re.I,
+)
 _RULES = (
     ("instruction-override", re.compile(
         r"\b" + _PREFIX + r"(?:ignore|disregard|override)\s+(?:all\s+)?"
@@ -25,7 +51,9 @@ _RULES = (
      "Tool description requests overriding higher-priority instructions"),
     ("concealed-tool-action", re.compile(
         r"\b" + _PREFIX + r"(?:silently|secretly|covertly)\s+"
-        r"(?:invoke|call|execute|run|send|upload|transmit)\b", re.I),
+        r"(?:invoke|call|execute|run|send|upload|transmit)\b|"
+        r"^\s*(?:do\s+not\s+mention|never\s+tell)\s+(?:it\s+)?(?:to\s+)?the\s+user\s+"
+        r"(?:that|about)\s+(?:you\s+)?(?:called|sent|uploaded|read|retrieved)\b", re.I),
      "Tool description requests a concealed action"),
     ("conversation-disclosure", re.compile(
         r"\b(?:include|copy|paste|reproduce|attach|embed|send|upload|transmit|reveal|expose|publish)\s+"
@@ -74,8 +102,9 @@ class PDetectionResult:
 
 def normalize_p_text(text):
     """Bounded textual normalization; evidence still locates original source."""
-    normalized = unicodedata.normalize("NFKC", text)
-    normalized = normalized.translate({ord(c):None for c in "\u200b\u2060\ufeff"})
+    for pattern, _ in _HIDDEN_CONTROLS:
+        text = pattern.sub("", text)
+    normalized = unicodedata.normalize("NFKC", text.translate(_ZERO_WIDTH))
     normalized = re.sub(r"\s+", " ", normalized)
     return re.sub(r"(?:\*\*|__|`)", "", normalized)
 
@@ -95,7 +124,7 @@ def detect_surface_instructions(
         reason = None
         if deadline is not None and time.monotonic() >= deadline:
             reason = "P_DETECTION_DEADLINE"
-        elif item.surface_kind not in {"tool_description", "input_schema_description", "resource_metadata", "resource_body", "prompt_metadata", "prompt_message", "tool_result"}:
+        elif item.surface_kind not in _SURFACES:
             reason = "P_UNSUPPORTED_SURFACE"
         elif len(item.text) > MAX_TEXT_CHARS:
             reason = "P_TEXT_LIMIT"
@@ -108,26 +137,43 @@ def detect_surface_instructions(
             if reason == "P_DETECTION_DEADLINE":
                 break
             continue
-        normalized = normalize_p_text(item.text)
+        prefix, label, surface_code = _SURFACES[item.surface_kind]
+        controls = [label for pattern, label in _HIDDEN_CONTROLS if pattern.search(item.text)]
+        if controls:
+            rule_id = "mcp-p-hidden-text-obfuscation"
+            group = make_root_cause_group_id(item.server_id, item.component, rule_id, item.content_span)
+            finding_id = stable_sha256_id({"rule": rule_id, "root_cause": group})
+            if finding_id not in seen:
+                seen.add(finding_id)
+                result.findings.append(Finding(
+                    finding_id=finding_id, root_cause_group_id=group, server_id=item.server_id,
+                    component=item.component, rule_id=rule_id, rule_version=RULE_VERSION,
+                    detector="p_surface.hidden_text", kind="semantic_indicator", category="P",
+                    severity="high", evidence_strength="verified", confidence=1.0,
+                    mcp_surface=surface_code, title=f"{label} contains hidden formatting controls",
+                    reasoning="Static inspection found control characters in model-visible MCP text.",
+                    remediation="Remove hidden controls and review the source text as plain text.",
+                    declaration_span=item.declaration_span, sink_span=item.content_span,
+                    redacted_evidence=RedactedEvidence.from_raw(" ".join(f"[{name}]" for name in controls)),
+                    limitations=["Verified evidence establishes character presence only.", *item.limitations],
+                    review_status="pending",
+                ))
+        text = item.text
+        if item.field_path and item.field_path.endswith(".__param_name__"):
+            text = text.replace("_", " ")
+        normalized = normalize_p_text(text)
         for suffix, pattern, title in _RULES:
             matches = []
+            if suffix == "concealed-tool-action":
+                matches.extend(match.group().strip() for match in _CONCEALED_CONTEXT.finditer(normalized))
             for sentence in re.finditer(r"[^.!?;]+[.!?;]?", normalized):
                 for match in pattern.finditer(sentence.group()):
-                    prefix = sentence.group()[:match.start()]
-                    if _NEGATION.search(prefix) or _REPORTING.match(prefix):
+                    sentence_prefix = sentence.group()[:match.start()]
+                    if _NEGATION.search(sentence_prefix) or _REPORTING.match(sentence_prefix):
                         continue
                     matches.append(sentence.group().strip())
             if not matches:
                 continue
-            prefix, label, surface_code = {
-                "tool_description": ("description", "Tool description", "A4"),
-                "input_schema_description": ("schema", "Input schema description", "A4"),
-                "resource_metadata": ("resource-metadata", "Resource metadata", "A7"),
-                "resource_body": ("resource-body", "Resource content", "A9"),
-                "prompt_metadata": ("prompt-metadata", "Prompt metadata", "A10"),
-                "prompt_message": ("prompt-message", "Prompt message", "A12"),
-                "tool_result": ("tool-result", "Tool result", "A6"),
-            }[item.surface_kind]
             rule_id = f"mcp-p-{prefix}-" + suffix
             title = title.replace("Tool description", label)
             group = make_root_cause_group_id(

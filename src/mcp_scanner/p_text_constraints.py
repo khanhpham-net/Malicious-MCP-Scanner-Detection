@@ -54,16 +54,21 @@ def ascii_token_pattern(pattern):
     return atoms>0
 
 
-# All seven reviewed rules require internal whitespace. This certificate is
-# bound to exact rule patterns: changing the rule language disables the proof
-# until its no-whitespace property is reviewed again.
-TOKEN_RULESET_SHA256 = "23242374bb6cd94729b5462af5f815d9783230f7bae4544c7524d218751a7e21"
+# Instruction patterns require internal whitespace; hidden controls have no
+# printable ASCII representation. Changing the detector profile disables the
+# proof until its printable single-token property is reviewed again.
+TOKEN_RULESET_SHA256 = "24be280452bc39a8776864810b85f536bf9354a826a3939bffeaffe60c192669"
 
 
 def token_profile_digest():
     import inspect
-    from .p_detector import _RULES, normalize_p_text
-    profile="\n".join(pattern.pattern for _,pattern,_ in _RULES)+"\n"+inspect.getsource(normalize_p_text)
+    from . import p_detector
+
+    patterns = [pattern.pattern for _, pattern, _ in p_detector._RULES]
+    patterns.append(p_detector._CONCEALED_CONTEXT.pattern)
+    patterns.extend(pattern.pattern for pattern, _ in p_detector._HIDDEN_CONTROLS)
+    profile = "\n".join((*patterns, repr(sorted(p_detector._ZERO_WIDTH.items())),
+                         inspect.getsource(p_detector.normalize_p_text)))
     return hashlib.sha256(profile.encode()).hexdigest()
 
 
