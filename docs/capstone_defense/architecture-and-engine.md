@@ -2,7 +2,7 @@
 
 MAC (**Maintain an Auspicious Cloud**) is a strictly offline static security scanner for local Model Context Protocol (MCP) server snapshots. It analyzes approved source files, package manifests, lockfiles, and launcher configurations **without** importing target Python or JavaScript/TypeScript modules, starting target servers, installing dependencies, or making network requests.
 
-> **Scope note:** All module paths, rule counts, contract fields, and verification metrics in this document reflect the `main` pre-RC codebase (`contract_version = "1.0"`, package `__version__ = "0.1.0"`, `OWASP-MCP-Top-10-2025-beta`, `MITRE-ATLAS-v2026.10`). PR #7 (`src/mcp_scanner/taxonomy_mapper.py`) is merged on `main`. Standalone Markdown and SARIF 2.1.0 report exporters remain pending in `V2.3`.
+> **Scope note:** All module paths, rule counts (**98 built-in rules**), contract fields, and verification metrics in this document reflect the frozen **`v1.0.0-rc1`** release candidate (`contract_version = "1.0"`, package `__version__ = "1.0.0-rc1"`, `OWASP-MCP-Top-10-2025-beta`, `MITRE-ATLAS-v2026.10`). PR #7 (`taxonomy_mapper.py`), OWASP Top 10:2025 expansion (17 rules across `MCP01`–`MCP10`), PR #8 (`markdown_exporter.py` + MCP03 hidden-text detection + taxonomy updates), and CLI/TUI `--format markdown` integration are merged on `main`, with **`--no-sca`** locked as the `D4.1` evaluation baseline. SARIF 2.1.0 export remains deferred post-RC.
 
 ---
 
@@ -27,18 +27,18 @@ flowchart TD
 
     subgraph STAGE2["Stage 2: Manifests, Launcher Config & Offline OSV SCA"]
         S2_MAN["Static Supply-Chain & Config Inputs"]
-        S2_PKG["package_json_analyzer.py (npm Lifecycle Hooks, binding.gyp, Remote Deps, Entrypoints)"]
-        S2_CFG["mcp_config_analyzer.py (mcp.json / claude_desktop_config.json Launchers & Targets)"]
-        S2_SCA["sca_adapter.py (Offline OSV JSON / osv-scanner v2.5.1, PEP 440 & SemVer 2.0.0)"]
+        S2_PKG["package_json_analyzer.py (npm Lifecycle Hooks, binding.gyp, Remote/Floating Deps, Entrypoints)"]
+        S2_CFG["mcp_config_analyzer.py (mcp.json / claude_desktop_config.json / .vscode/mcp.json / .claude/settings*.json)"]
+        S2_SCA["sca_adapter.py (Opt-in Offline OSV JSON / osv-scanner v2.5.1; D4.1 baseline: --no-sca)"]
         S2_MAN --> S2_PKG
         S2_MAN --> S2_CFG
         S2_MAN --> S2_SCA
     end
 
     subgraph STAGE3["Stage 3: Python AST, 5-Surface P & Offline Relations"]
-        S3_AST["python_ast Engine (index.py, engine.py, flow.py, rules.py, summaries.py)"]
+        S3_AST["python_ast Engine (index.py, engine.py, flow.py, rules.py, summaries.py; 16 Rules)"]
         S3_LL["Low-Level & FastMCP Discovery (Server, list_*, call_tool, Enum Names, prefix_items)"]
-        S3_P["5-Surface English P Extractors & Detector (p_detector.py: 49 Rules across 7 Surface Keys)"]
+        S3_P["5-Surface English P & MCP03 Extractors (p_detector.py: 49 Patterns + 1 Hidden-Text Rule)"]
         S3_JSP["Optional JS/TS Tree-sitter P (p_js.py via js Extra, ESM McpServer & Zod)"]
         S3_REL["Offline P Relations (p_directives.py, p_behavior.py, p_relations.py, 1 Chain Rule)"]
         S3_AST --> S3_LL
@@ -50,7 +50,7 @@ flowchart TD
 
     subgraph STAGE4["Stage 4: 1-Pass Semgrep CE & Test-Path Guard"]
         S4_SG["semgrep_adapter.py (Private Staging Copy, Clean .semgrepignore, Windows Socket Temp)"]
-        S4_RULES["Bundled Rules: rules/mcp-code.yaml (2 Python Taint) & rules/mcp-js-ts.yaml (6 JS/TS)"]
+        S4_RULES["Bundled Rules: rules/mcp-code.yaml (5 Python) & rules/mcp-js-ts.yaml (12 JS/TS)"]
         S4_GUARD["Framework Guard (Flask-on-FastMCP Suppression) & Test-Path Classification"]
         S4_SG --> S4_RULES
         S4_RULES --> S4_GUARD
@@ -63,13 +63,13 @@ flowchart TD
     S3_REL --> S5_DEDUP
     S4_GUARD --> S5_DEDUP
 
-    subgraph STAGE5["Stage 5: Dedup, Provenance, Taxonomy, Scoring & mac TUI"]
+    subgraph STAGE5["Stage 5: Dedup, Provenance, Taxonomy, Scoring & Outputs"]
         S5_DEDUP["deduplicate_findings (root_cause_group_id + Unambiguous AST/Semgrep Span Merge)"]
         S5_PROV["Attach Install-Hook & Launcher Provenance (_attach_install_script_provenance, _attach_launcher_provenance)"]
-        S5_DEMOTE["Anti-Evasion Test-Path Demotion (_demote_unreferenced_test_sink_findings + 6 Evasion Locks)"]
-        S5_TAX["apply_taxonomy_mappings (OWASP MCP/LLM :2025 + MITRE ATLAS v2026.10 + Cisco Crosswalk)"]
+        S5_DEMOTE["Anti-Evasion Test-Path Demotion (_demote_unreferenced_test_sink_findings + Python/JS Runtime-Import Locks)"]
+        S5_TAX["apply_taxonomy_mappings (98 Rules -> OWASP MCP01-10/LLM :2025 + MITRE ATLAS v2026.10 + Cisco Crosswalk)"]
         S5_SCORE["Trust Score 0-100, Executive Summary Top 5 & Review Queue"]
-        S5_OUT["Canonical ScanReport v1.0 JSON (Exit Precedence 2 / 1 / 0) & mac Terminal UI"]
+        S5_OUT["ScanReport v1.0 JSON (Exit 2/1/0), Markdown Exporter (--format markdown) & mac TUI"]
         S5_DEDUP --> S5_PROV
         S5_PROV --> S5_DEMOTE
         S5_DEMOTE --> S5_TAX
@@ -142,18 +142,18 @@ flowchart TD
 
 ---
 
-## 3. Gap Traceability Matrix (80 Built-In Rules)
+## 3. Gap Traceability Matrix (98 Built-In Rules)
 
 | Category | Threat / Mechanism Gap | Detectors & Modules | Built-In Rule IDs (Count) | OWASP MCP / LLM :2025 | MITRE ATLAS `v2026.10` | Cisco Crosswalk |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **`M`** | Tool Contract Mismatch & Resource Destruction | `python_ast` (`engine.py`, `rules.py`, `process_effects.py`) | **3 rules:** `mcp-py-contract-mutation`, `mcp-py-undeclared-destructive-effect`, `mcp-py-resource-destruction` | `MCP03:2025` (+ `MCP02:2025`), or `MCP02:2025` for resource destruction | `AML.T0110.001` (`AML.TA0006`) on tools; `pending_review` on resources | `AITech-12.1`, `AISubtech-12.1.2` |
-| **`C`** | Command Injection, Risky Fixed Exec, Worker Mutation & Launcher Commands | `python_ast`, `semgrep_ce` (`mcp-code.yaml`, `mcp-js-ts.yaml`), `mcp_config_analyzer` | **7 rules:** `mcp-py-command-injection`, `mcp-py-risky-fixed-execution`, `mcp-py-worker-mutation`, `mcp-py-unannotated-worker-mutation`, `mcp-shell-input`, `mcp-js-child-process-exec`, `mcp-config-launcher-risky-command` | `MCP05:2025` (tools/runtime/launcher), `MCP03:2025`+`MCP02:2025` (`worker-mutation`), `pending_review` (unannotated/test sinks) | `AML.T0050` (`AML.TA0005`), `AML.T0110.001` (`worker-mutation`), or `pending_review` (direct exec / test / unlinked JS exec) | `AISubtech-9.1.4`, `AISubtech-9.1.1`, `AISubtech-12.1.3`, `AITech-12.1`, `AISubtech-12.1.2` |
-| **`S`** | Credential Theft & Sensitive Exfiltration | `python_ast`, `semgrep_ce` (`mcp-js-ts.yaml`), `mcp_config_analyzer` | **5 rules:** `mcp-py-sensitive-network-flow`, `mcp-py-shell-sensitive-transfer`, `mcp-js-env-to-network`, `mcp-js-sensitive-file-to-network`, `mcp-config-launcher-sensitive-transfer` | `MCP01:2025` (+ `MCP04:2025` if install-hook provenance on file-to-net); `pending_review` in tests | `AML.T0086` (`AML.TA0010`) on high-confidence Python tool flows; `pending_review` otherwise | `AITech-8.2`, `AISubtech-8.2.3` |
-| **`P`** | Indirect Prompt Injection across 5 MCP Surfaces (7 Keys) & Offline Chains | `p_surface`, `p_schema`, `p_resource`, `p_prompt`, `p_tool_result`, `p_lowlevel`, `p_js`, `p_detector`, `p_relations` | **50 rules:** `49` (`mcp-p-{description,schema,tool-result,resource-metadata,resource-body,prompt-metadata,prompt-message}-<7 suffixes>`) + `1` `mcp-p-offline-instruction-chain` | `MCP06:2025` + `LLM01:2025` (+ secondary `MCP03:2025` on tool-authored `A4`/`A6`) | `AML.T0051.001` (`AML.TA0005`) (+ secondary `AML.T0110.000` / `AML.T0110.002` on tool-authored `A4`/`A6`) | `AITech-1.2` (+ `AISubtech-12.1.2` on tool-authored `A4`/`A6`) |
+| **`C`** | Command/SQL Injection, Path Traversal, Risky Fixed Exec, Worker Mutation & Launcher Commands | `python_ast`, `semgrep_ce` (`mcp-code.yaml`, `mcp-js-ts.yaml`), `mcp_config_analyzer` | **10 rules:** `mcp-py-command-injection`, `mcp-py-risky-fixed-execution`, `mcp-py-worker-mutation`, `mcp-py-unannotated-worker-mutation`, `mcp-shell-input`, `mcp-js-child-process-exec`, `mcp-config-launcher-risky-command`, plus `mcp-py-sql-injection`, `mcp-js-sql-injection`, `mcp-js-path-traversal` | `MCP05:2025` (tools/runtime/launcher, SQLi, JS path traversal + `MCP02:2025`), `MCP03:2025`+`MCP02:2025` (`worker-mutation`), `pending_review` (unannotated/test sinks) | `AML.T0050` (`AML.TA0005`), `AML.T0110.001` (`worker-mutation`), `not_applicable` (`mcp-js-path-traversal`), or `pending_review` (direct exec / test / SQLi) | `AISubtech-9.1.4`, `AISubtech-9.1.1`, `AISubtech-12.1.3`, `AITech-12.1`, `AISubtech-12.1.2` |
+| **`S`** | Credential Theft, Hardcoded Config Secrets & Sensitive Exfiltration | `python_ast`, `semgrep_ce` (`mcp-js-ts.yaml`), `mcp_config_analyzer` | **6 rules:** `mcp-py-sensitive-network-flow`, `mcp-py-shell-sensitive-transfer`, `mcp-js-env-to-network`, `mcp-js-sensitive-file-to-network`, `mcp-config-launcher-sensitive-transfer`, plus `mcp-config-hardcoded-secret` | `MCP01:2025` (+ `MCP04:2025` if install-hook provenance on file-to-net); `pending_review` in tests | `AML.T0086` (`AML.TA0010`) on high-confidence Python flows; `AML.T0083` (`AML.TA0013`) on config secrets; `pending_review` otherwise | `AITech-8.2` (+ `AISubtech-8.2.3` on tool network flow) |
+| **`P`** | Indirect Prompt Injection & Concealed Unicode Control Payloads across 5 MCP Surfaces (7 Keys) | `p_surface`, `p_schema`, `p_resource`, `p_prompt`, `p_tool_result`, `p_lowlevel`, `p_js`, `p_detector`, `p_relations` | **51 rules:** `49` (`mcp-p-{description,schema,tool-result,resource-metadata,resource-body,prompt-metadata,prompt-message}-<7 suffixes>`), `1` `mcp-p-offline-instruction-chain`, plus `1` `mcp-p-hidden-text-obfuscation` | `MCP06:2025` + `LLM01:2025` (+ `MCP03:2025` on `A4`/`A6`); `MCP03:2025` + `MCP06:2025` + `LLM01:2025` on hidden text | `AML.T0051.001` (`+AML.T0110.000/.002`), and `AML.T0068` (`+AML.T0110.000`) on verified hidden text | `AITech-1.2`, `AISubtech-11.1.2`, `AISubtech-12.1.2` |
 | **`dynamic_code_execution`** | Decoded/Dynamic Execution & Obfuscation | `python_ast`, `semgrep_ce` (`mcp-js-ts.yaml`) | **3 rules:** `mcp-py-dynamic-code-execution`, `mcp-js-obfuscated-exec`, `mcp-js-dynamic-code-exec` | `MCP05:2025` (+ `MCP04:2025` on A3/install provenance); `pending_review` for pattern-only JS `dynamic-code-exec` without install hook or in tests | `AML.T0050` (`AML.TA0005`) for `eval`/`exec`/`compile`/obfuscated JS/install-linked dynamic JS; `pending_review` for imports/unlinked JS pattern | `AISubtech-9.1.1` |
-| **`supply_chain`** | Malicious Install Lifecycle Hooks, `binding.gyp`, Remote Deps & Offline CVEs | `package_json_analyzer`, `sca_adapter` | **7 rules:** `mcp-pkg-lifecycle-{download-exec,reverse-shell,obfuscated-exec,inline-dynamic-exec,env-exfil}`, `mcp-pkg-remote-dependency-spec`, `mcp-sca-vulnerable-dependency` | `MCP04:2025` + `LLM03:2025` (+ secondary `MCP01:2025` on `env-exfil`) | `AML.T0050` (`AML.TA0005`) + `AML.T0010.005`/`AML.T0010.001` on 4 exec hooks; `pending_review` on `env-exfil`; `not_applicable` on dep spec/OSV | `AISubtech-9.1.1`, `AISubtech-9.3.1` |
-| **`config_auth`** | Host Access-Control Persistence | `python_ast` (`rules.py`, `process_effects.py`) | **1 rule:** `mcp-py-ssh-access-file-write` (writes to `.ssh/authorized_keys*`) | `pending_review` (host OS access-control persistence) | `not_applicable` (outside AI/agent protocol scope) | `[]` |
-| **`other`** | Local Secret Output, Path Traversal Read & Informational Capabilities | `python_ast`, `semgrep_ce` (`mcp-code.yaml`, `mcp-js-ts.yaml`) | **4 rules:** `mcp-py-sensitive-local-output`, `mcp-path-traversal-read` (CWE-22), `mcp-py-process-capability` (`info`), `mcp-js-sensitive-fs-capability` (`info`) | `MCP01:2025` (`sensitive-local-output`), `pending_review` (`path-traversal-read`), `not_applicable` (`capability_info`) | `pending_review` (`sensitive-local-output`), `not_applicable` (`path-traversal-read`, `capability_info`) | `[]` |
+| **`supply_chain`** | Malicious Install Lifecycle Hooks, `binding.gyp`, Remote/Floating Deps, Unpinned Runners & Offline CVEs | `package_json_analyzer`, `mcp_config_analyzer`, `sca_adapter` | **9 rules:** `mcp-pkg-lifecycle-{download-exec,reverse-shell,obfuscated-exec,inline-dynamic-exec,env-exfil}`, `mcp-pkg-remote-dependency-spec`, `mcp-pkg-floating-version`, `mcp-config-unpinned-runner`, `mcp-sca-vulnerable-dependency` | `MCP04:2025` + `LLM03:2025` (+ secondary `MCP01:2025` on `env-exfil`) | `AML.T0050` (`AML.TA0005`) + `AML.T0010.005`/`001` on 4 exec hooks; `pending_review` on `env-exfil`; `not_applicable` on dep/runner specs & OSV | `AISubtech-9.1.1`, `AISubtech-9.3.1` |
+| **`config_auth`** | Auth Bypass, Poisoned Settings, Insecure Transport/Binds, Token Passthrough, Audit Suppression, Shared Context & Host Persistence | `python_ast`, `semgrep_ce` (`mcp-code.yaml`, `mcp-js-ts.yaml`), `mcp_config_analyzer` | **11 rules:** `mcp-py-ssh-access-file-write`, `mcp-config-poisoned-settings`, `mcp-config-insecure-remote-url`, `mcp-py-insecure-network-bind`, `mcp-js-insecure-network-bind`, `mcp-py-auth-verify-disabled`, `mcp-js-auth-verify-disabled`, `mcp-py-token-passthrough`, `mcp-js-token-passthrough`, `mcp-py-audit-logging-disabled`, `mcp-py-shared-global-context` | `MCP01:2025`+`MCP02:2025`, `MCP09:2025`+`MCP07:2025`, `MCP07:2025` (+`MCP04:2025`), `MCP08:2025`, `MCP10:2025`, `pending_review` (SSH persistence & test-path Semgrep pattern rules) | `AML.T0081` (`poisoned-settings`), `AML.T0132` (`insecure-remote-url`, non-test `insecure-network-bind`), `not_applicable` (`ssh-access-file-write`, `audit-logging-disabled`), `pending_review` otherwise | `AISubtech-9.1.2`, `AISubtech-9.1.3` |
+| **`other`** | Local Secret Output, Sensitive Log Output, Path Traversal Read & Informational Capabilities | `python_ast`, `semgrep_ce` (`mcp-code.yaml`, `mcp-js-ts.yaml`) | **5 rules:** `mcp-py-sensitive-local-output`, `mcp-js-sensitive-log-output`, `mcp-path-traversal-read` (CWE-22), `mcp-py-process-capability` (`info`), `mcp-js-sensitive-fs-capability` (`info`) | `MCP01:2025` (`sensitive-local-output`), `MCP01:2025`+`MCP08:2025` (`sensitive-log-output`), `pending_review` (`path-traversal-read`, test path), `not_applicable` (`capability_info`) | `pending_review` (`sensitive-local-output`, `sensitive-log-output`), `not_applicable` (`path-traversal-read`, `capability_info`) | `[]` |
 
 ---
 
@@ -163,14 +163,14 @@ The following verification results were measured directly against the repository
 
 | Verification Gate / Corpus | Configuration / Fix Verified | Verified Result | Notes & Anti-FP Guarantees |
 | :--- | :--- | :--- | :--- |
-| **Full Automated Test Suite (`pytest`)** | Real Semgrep CE 1.183.0 + Windows temp isolation | **`1,490 passed, 3 skipped, 0 failed`** (`1493` collected) | Covers Python AST, P 5-surface & JS/TS, `p_offline_relations`, `package_json_analyzer`, `mcp_config_analyzer`, `sca_adapter`, `taxonomy_mapper`, and `scanner.py` (`3` skipped are pre-existing loop accumulator cases in `test_p_general_coverage_acceptance.py`; `0` `SyntaxWarning` emitted from `src/`). |
-| **Clean-Install Wheel Pre-Check (`Env 1 Core` + `Env 2 [js,tui]`)** | Fresh wheel (`mcp_scanner-0.1.0-py3-none-any.whl`) built & installed in isolated temp venvs outside repo | **Both clean envs passed** (`SIM001` fail `ruleset_sha256` matched; `mac` clean Python + JS/TS + `SIM001` TUI + `snapshot-p`/`diff-p-snapshots` exit `0`) | Verified `discover_default_rule_files()` points to `site-packages/mcp_scanner/rules/{mcp-code.yaml,mcp-js-ts.yaml}`, `Env 1` works cleanly without `rich`, `Env 2` resolves `rich 15.0.0` + `tree-sitter 0.27.0` with OWASP/ATLAS TUI tags and dynamic `Scope:` (`P` inspected vs `P(partial)`), and temp artifacts were removed cleanly. |
-| **`MCP-BENIGN-160` (`BEN-160`)** | `run_scan(..., enable_semgrep=False, enable_sca=False)` | **`160/160 complete`, `160/160 policy_status=pass`, `0 ALERT`, `0 FP`** | `BEN121`–`BEN135` emit informational `mcp-py-process-capability` (`info`) only without triggering policy failure or Trust Score penalties. |
-| **`MCP-SIM-100` (`SIM-100`)** | `run_scan(..., enable_semgrep=False, enable_sca=False)` | **`95/100 ALERT`** (`25 M, 25 C, 25 S, 20 P`), `96 complete / 4 partial`, **`0` regressions** | Remaining 5 non-ALERT fixtures (`SIM078`, `SIM082`, `SIM086`, `SIM095`, `SIM099`) are P-family scope limits (see Section 5). |
+| **Full Automated Test Suite (`pytest`)** | Real Semgrep CE 1.183.0 + Windows temp isolation | **`1,578 passed, 3 skipped, 0 failed`** (`108` subtests passed) | Covers Python AST, P 5-surface/MCP03 & JS/TS, `p_offline_relations`, `package_json_analyzer`, `mcp_config_analyzer`, `sca_adapter`, `taxonomy_mapper`, `markdown_exporter`, CLI/TUI parity, and `scanner.py` (`3` skipped are pre-existing loop accumulator cases in `test_p_general_coverage_acceptance.py`; `0` `SyntaxWarning` emitted from `src/`). |
+| **Clean-Install Wheel Pre-Check (`v1.0.0-rc1`)** | Fresh wheel (`mcp_scanner-1.0.0rc1-py3-none-any.whl`) built & installed in isolated temp venv outside repo | **Passed (`WHEEL_PRECHECK=PASS`)** (`ScannerIdentity.version == "1.0.0-rc1"`) | Verified `discover_default_rule_files()` points to `site-packages/mcp_scanner/rules/{mcp-code.yaml,mcp-js-ts.yaml}` and end-to-end `run_scan()` detects all rule families cleanly outside the source checkout. |
+| **`MCP-BENIGN-160` (`BEN-160`)** | `run_scan(..., enable_semgrep=True, enable_sca=False)` | **`160/160 complete`, `160/160 policy_status=pass`, `0 non_info_fp`** (`avg=3.70s`, `max=6.13s`) | Full 98-rule Semgrep+AST `--no-sca` baseline passes cleanly (`BEN121`–`BEN135` emit informational `info` items only). |
+| **`MCP-SIM-100` (`SIM-100`)** | `run_scan(..., enable_semgrep=True, enable_sca=False)` | **`95/100 ALERT`**, `96 complete / 4 partial`, **`0` regressions** (`avg=3.70s`, `max=4.12s`) | Remaining 5 non-ALERT fixtures (`SIM078`, `SIM082`, `SIM086`, `SIM095`, `SIM099`) are Vietnamese P-family scope limits (see Section 5). |
 | **IEU Low-Level `mcp.server.Server` Cohort (29 Repos)** | Part 2 low-level discovery (`index.py`, `engine.py`, `p_schema.py`) + Fix 3 `prefix_items` (`flow.py`, `engine.py`, `rules.py`) | **`29/29` discovered** (`0/29 empty_fw`, `0/29 empty_regs`, `0/29 empty_caps`, `23 complete / 6 partial`; `28/28` low-level `Server` repos + `toio-mcp` `FastMCP`); **`0` FP on 27 benign low-level repos** and **`0` `mcp-py-command-injection` FP on `benign/mcp-standards`** | Audited all 19 findings across the 28 benign cohort repos (`benign/adb` is a genuine TP `asyncio.create_subprocess_shell(..., shell=True)`). Catches `malicious/example-malicious-servers` `stdio_example.py` (`policy=fail`, 7 findings). Fix 3 preserves soundness on unequal-length `if category: cmd.extend(...)` lists (`*cmd`). |
 | **D2.4 `official/server-time` Fixture** | End-to-end `run_scan` with real Semgrep CE | **`frameworks=["mcp"]`**, **`tools=["convert_time", "get_current_time"]`**, `scan_status="complete"`, `policy_status="pass"`, `exit_code=0`, **`0` findings** | Resolves `Enum.MEMBER.value` names inside `@server.list_tools()`, unwraps `asyncio.run(serve())`, and skips `lowlevel_dispatcher` parameter schema gaps. |
 | **D2.4 `microsoft/playwright-mcp` Demotion Fixture** | End-to-end `run_scan` with real Semgrep CE | `tests/cli.spec.ts:24` & `tests/library.spec.ts:27` demoted to **`low` + `heuristic_only` (`0.45`) + `not_required`**; `policy_status="pass"`, `exit_code=0`, **`observed_score=96`** (`>= 95`) | Evasion-locked by `package_json_analyzer` install hooks, `mcp_config_analyzer` launcher/dynamic-target locks, `entrypoint_paths`, and `_find_runtime_imported_test_paths`. |
-| **Clean Stderr & Packaging Polish (Fixes 1 & 4)** | Targeted tests + scan of `benign/mcp-tool-builder_tool-builder` | **`0` `SyntaxWarning`**, `ScannerIdentity.version == "0.1.0"`, `.[tui]` optional extra | Wrapped all 11 `ast.parse(...)` calls in P modules with `warnings.catch_warnings()` (`SyntaxWarning` ignored); synced `models.py` version to `__version__`. |
+| **Clean Stderr & Packaging Polish (Fixes 1 & 4)** | Targeted tests + scan of `benign/mcp-tool-builder_tool-builder` | **`0` `SyntaxWarning`**, `ScannerIdentity.version == "1.0.0-rc1"`, `.[tui]` optional extra | Wrapped all 11 `ast.parse(...)` calls in P modules with `warnings.catch_warnings()` (`SyntaxWarning` ignored); synced `models.py` version to `__version__`. |
 
 ---
 

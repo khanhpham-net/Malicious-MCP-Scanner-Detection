@@ -47,7 +47,7 @@ $IEU_ROOT = "C:\path\to\mcp-scanner-ieu-main\dataset"
 | `0:40 – 1:55` | **Case 1: Clean Low-Level Python SDK** | `mac scan <server-time> --details` | Low-level `mcp.server.Server` + `Enum` tool names (`get_current_time`, `convert_time`) discovered cleanly; `COMPLETE`, `100/100`, `0 findings`, dynamic `Scope:` line in `< 5 s`. |
 | `1:55 – 3:45` | **Case 2: Standard Benchmark (`SIM-100`)** | `mac scan ...\SIM001 --details` (or `SIM026`) + `mac scan ...\SIM076 --details` | Contrast grounded code/worker mutation (`M`/`C`, `MCP03:2025 \| AML.T0110.001`) against heuristic English Prompt Injection (`P`, `MCP06:2025 \| AML.T0051.001`, `heuristic_only`, score `88/100`). |
 | `3:45 – 5:45` | **Case 3: Real Malware (`IEU`) & `--batch`** | `backdoor_PoC --single --details`, `malicious-intent --single --details`, and `--batch --details` | Real Connor launcher/SSH backdoors (`0/100`), real npm `preinstall` reverse shell (`0/100`, `MCP04:2025 \| AML.T0050`), and multi-server `--batch` throughput well under `60 s/server`. |
-| `5:45 – 6:30` | **Summary & Honest Boundaries** | Wrap up with Stage 5 taxonomy & limitations | Explain fail-closed `partial` (`exit 2 > 1 > 0`), anti-evasion test demotion locks, and `V2.3` Markdown/SARIF export roadmap. |
+| `5:45 – 6:30` | **Summary & Honest Boundaries** | Wrap up with Stage 5 taxonomy & limitations | Explain fail-closed `partial` (`exit 2 > 1 > 0`), anti-evasion test demotion locks, `--no-sca` baseline (`D4.1`), and live `--format markdown` / `[M] Save Markdown` export (SARIF deferred post-RC). |
 
 ---
 

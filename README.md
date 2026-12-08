@@ -160,7 +160,8 @@ categories, and rule IDs.
 
 SCA is opt-in through `--osv-db PATH` or `MCP_SCANNER_OSV_DB`. It reports
 `unmeasured` when disabled. Pass `--no-sca` to disable an environment-provided
-configuration.
+configuration; the frozen `v1.0.0-rc1` benchmark baseline (`D4.1`) runs with
+`--no-sca`.
 
 ```sh
 mac scan ./snapshot --osv-db ./osv-json
