@@ -306,6 +306,31 @@ class ScanPipelineTests(unittest.TestCase):
             self.assertEqual(finding.review_status, "pending")
             self.assertNotIn("_0xabcd", finding.redacted_evidence.snippet)
 
+    def test_oversized_js_loader_checks_included_and_skipped_files_with_raised_limit(self) -> None:
+        decoder = b"eval(function(a){return String.fromCharCode(...a)}([" + b"32," * 11 + b"32]));"
+        mib = 1024 * 1024
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "included.js").write_bytes(decoder + b"\n" + b"// padding\n" * (mib // 10))
+            (root / "minified.cjs").write_bytes(decoder + b" " * mib)
+            (root / "too-large.mjs").write_bytes(decoder + b" " * (2 * mib))
+            (root / "small.js").write_bytes(decoder + b" " * 1024)
+
+            report = run_scan(
+                root, max_file_bytes=2 * mib, enable_semgrep=False, enable_python_ast=False, enable_sca=False,
+            )
+
+        self.assertEqual(report.coverage.scanned_files, ["included.js"])
+        self.assertEqual({(item.path, item.reason) for item in report.coverage.skipped_files}, {
+            ("minified.cjs", "minified_file"),
+            ("too-large.mjs", "file_too_large"),
+            ("small.js", "minified_file"),
+        })
+        self.assertCountEqual(
+            [f.sink_span.path for f in report.findings if f.rule_id == "mcp-js-oversized-obfuscated-loader"],
+            ["included.js", "minified.cjs", "too-large.mjs"],
+        )
+
     def test_inventory_honors_larger_file_limit_while_semgrep_staging_keeps_its_cap(self) -> None:
         import subprocess
 

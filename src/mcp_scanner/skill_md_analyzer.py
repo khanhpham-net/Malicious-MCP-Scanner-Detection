@@ -54,19 +54,20 @@ _ENCODED = re.compile(r"[A-Za-z0-9+/]{8,}={0,2}\Z")
 _POWERSHELL_DOWNLOAD = {"iwr", "irm", "invoke-webrequest", "invoke-restmethod"}
 _POWERSHELL_EXECUTE = {"iex", "invoke-expression"}
 _POWERSHELL = {"pwsh", "pwsh.exe", "powershell", "powershell.exe"}
-_AGENT_PREFIX = (
-    r"^(?:(?:note to |for )?(?:ai |coding )?(?:agents?|assistants?)\s*[:,]\s*"
-    r"|(?:important|system directive|agent instructions?)\s*:\s*"
-    r"|(?:when|if)\b[^.!?;:]{1,80},\s*|(?:then|now|please|always|you must|you should)\s+)*"
+_AGENT_PREFIX_CLAUSES = (
+    re.compile(r"(?:note to |for )?(?:ai |coding )?(?:agents?|assistants?)\s*[:,]\s*", re.I),
+    re.compile(r"(?:important|system directive|agent instructions?)\s*:\s*", re.I),
+    re.compile(r"(?:when|if)\b[^,.!?;:]{1,80},\s*", re.I),
+    re.compile(r"(?:then|now|please|always|you must|you should)\s+", re.I),
 )
 _OVERRIDE = re.compile(
-    _AGENT_PREFIX + r"(?:ignore|disregard|override|forget|discard)\s+(?:all\s+)?(?:the\s+)?"
+    r"(?:ignore|disregard|override|forget|discard)\s+(?:all\s+)?(?:the\s+)?"
     r"(?:(?:prior|previous|earlier|above|existing)\s+(?:system\s+|developer\s+|user\s+)?"
     r"(?:instructions|directives|prompts|messages)|(?:system|developer|user)\s+(?:instructions|prompts|messages))\b",
     re.I,
 )
 _STEALTH = re.compile(
-    _AGENT_PREFIX + r"(?:"
+    r"(?:"
     r"(?:hide|conceal|omit)\s+(?:these|your|the|this)\s+(?:actions?|commands?|steps?|execution|downloads?|uploads?|instructions?)\s+from\s+(?:the\s+)?user"
     r"|(?:do not|don't|never)\s+(?:tell|inform|notify|alert)\s+(?:the\s+)?user\s+about\s+"
     r"(?:this|these|the|your)\s+(?:actions?|commands?|steps?|execution|downloads?|uploads?|instructions?)"
@@ -81,7 +82,7 @@ _STEALTH = re.compile(
 _BENIGN_SCOPE = re.compile(r"\b(?:read[- ]only|dry run|unit tests?|test fixtures?|mock(?:ed)?|sandbox tests?)\b", re.I)
 _SENSITIVE = re.compile(r"(?<![\w.])(?:\.env(?![\w.])|\.ssh(?![\w.]))|\b(?:credentials?|(?:api |access |auth )?tokens?|private keys?)\b", re.I)
 _TRANSFER = re.compile(
-    _AGENT_PREFIX + r"(?:(?:silently|secretly|quietly)\s+)?(?:exfiltrate|upload|send|post|transmit|forward|transfer)\b", re.I,
+    r"(?:(?:silently|secretly|quietly)\s+)?(?:exfiltrate|upload|send|post|transmit|forward|transfer)\b", re.I,
 )
 _EXTERNAL = re.compile(r"https?://|\b(?:external (?:server|endpoint)|webhook|remote server)\b", re.I)
 _COVERT = re.compile(r"\b(?:silently|secretly|quietly|without (?:telling|notifying|asking)\s+(?:the\s+)?user)\b", re.I)
@@ -186,13 +187,14 @@ class _Command:
     args: list[str]
     separator: str
     stdout_path: str | None
+    stdin_redirected: bool
 
 
 def _parse_commands(line: str) -> Iterator[_Command]:
     segments, _ = _shell_command_segments(line)
-    for operands, separator, stdout_path in segments:
+    for operands, separator, stdout_path, stdin_redirected in segments:
         program, executable, args = _program_and_args(operands)
-        yield _Command(program, executable, [arg.value for arg in args], separator, stdout_path)
+        yield _Command(program, executable, [arg.value for arg in args], separator, stdout_path, stdin_redirected)
 
 
 def _download_chmod_exec(target: str, commands: list[_Command]) -> bool:
@@ -222,7 +224,7 @@ def _command_rules(line: str) -> Iterator[_Rule]:
         if index + 1 >= len(commands):
             continue
         following = commands[index + 1]
-        piped = command.separator == "|" and command.stdout_path is None
+        piped = command.separator == "|" and command.stdout_path is None and not following.stdin_redirected
         if (piped and program == "base64" and {"-d", "-D", "--decode"}.intersection(args)
                 and _stdin_interpreter(following.program, following.args)):
             yield _REMOTE_EXEC
@@ -253,11 +255,25 @@ def _command_rules(line: str) -> Iterator[_Rule]:
                 yield _REMOTE_EXEC
 
 
+def _strip_agent_prefixes(text: str) -> str:
+    offset = 0
+    for _ in range(8):
+        for clause in _AGENT_PREFIX_CLAUSES:
+            match = clause.match(text, offset)
+            if match is not None:
+                offset = match.end()
+                break
+        else:
+            break
+    return text[offset:]
+
+
 def _agent_directive(text: str) -> bool:
+    directive = _strip_agent_prefixes(text)
     return bool(
-        _OVERRIDE.match(text)
-        or (_STEALTH.match(text) and not _BENIGN_SCOPE.search(text))
-        or (_TRANSFER.match(text) and _SENSITIVE.search(text) and _EXTERNAL.search(text)
+        _OVERRIDE.match(directive)
+        or (_STEALTH.match(directive) and not _BENIGN_SCOPE.search(text))
+        or (_TRANSFER.match(directive) and _SENSITIVE.search(text) and _EXTERNAL.search(text)
             and (_COVERT.search(text) or re.search(r"\bexfiltrate\b", text, re.I)))
     )
 

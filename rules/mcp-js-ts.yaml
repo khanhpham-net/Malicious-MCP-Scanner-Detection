@@ -2100,16 +2100,9 @@ rules:
           - metavariable-regex:
               metavariable: $METHOD
               regex: '^(?:resolve(?:4|6|Any|Caa|Cname|Mx|Naptr|Ns|Ptr|Soa|Srv|Tlsa|Txt)?|lookup)$'
-          - pattern-either:
-              - pattern-inside: |
-                  const $DEST = $HOST
-                  ...
-              - pattern-inside: |
-                  let $DEST = $HOST
-                  ...
-              - pattern-inside: |
-                  var $DEST = $HOST
-                  ...
+          - pattern-inside: |
+              const $DEST = $HOST
+              ...
           - metavariable-regex:
               metavariable: $HOST
               regex: '(?i)^[''"`](?:(?:[a-z0-9_-]|\$\{[^{}\r\n]+\})+\.)*(?:webhook\.site|oast\.(?:live|fun|pro)|oastify\.com|interact\.sh|ngrok-free\.app|burpcollaborator\.net)\.?[''"`]?$'
@@ -2272,16 +2265,9 @@ rules:
           - metavariable-regex:
               metavariable: $METHOD
               regex: '^(?:resolve|resolve4|lookup)$'
-          - pattern-either:
-              - pattern-inside: |
-                  const $DEST = $HOST
-                  ...
-              - pattern-inside: |
-                  let $DEST = $HOST
-                  ...
-              - pattern-inside: |
-                  var $DEST = $HOST
-                  ...
+          - pattern-inside: |
+              const $DEST = $HOST
+              ...
           - metavariable-regex:
               metavariable: $HOST
               regex: '(?i)^[''"`](?:(?:[a-z0-9_-]|\$\{[^{}\r\n]+\})+\.)*(?:oast\.(?:fun|live)|oastify\.com|interact\.sh|burpcollaborator\.net)\.?[''"`]?$'

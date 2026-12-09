@@ -8,6 +8,7 @@ import time
 from collections.abc import Set
 from dataclasses import dataclass
 from pathlib import Path
+from stat import S_ISREG
 
 from .models import (
     AnalysisBoundary,
@@ -19,7 +20,7 @@ from .models import (
     make_finding_id,
     make_root_cause_group_id,
 )
-from .source_inventory import SourceInventory, _is_inside_root, _is_link_or_junction
+from .source_inventory import DEFAULT_MAX_FILE_BYTES, SourceInventory, _is_inside_root, _is_link_or_junction
 
 _HEAD_BYTES = 65_536
 _JS_EXTENSIONS = {".js", ".mjs", ".cjs"}
@@ -94,7 +95,7 @@ def _signature(head: bytes) -> _LoaderSignature | None:
     return None
 
 
-def _read_head(root: Path, rel_path: Path) -> bytes:
+def _read_head(root: Path, rel_path: Path, *, minimum_size: int = 0) -> bytes:
     if rel_path.anchor or ".." in rel_path.parts:
         return b""
     candidate = root / rel_path
@@ -105,7 +106,8 @@ def _read_head(root: Path, rel_path: Path) -> bytes:
     if not _is_inside_root(candidate, root):
         return b""
     try:
-        if candidate.is_file():
+        info = candidate.stat()
+        if S_ISREG(info.st_mode) and info.st_size >= minimum_size:
             with candidate.open("rb", buffering=0) as stream:
                 return stream.read(_HEAD_BYTES)
     except OSError:
@@ -134,21 +136,25 @@ def inspect_oversized_js_prefixes(
         )
         return True
 
-    for item in inventory.skipped_files:
-        path = Path(item.path)
-        if item.reason != "file_too_large" or path.suffix.lower() not in _JS_EXTENSIONS:
+    oversized_paths = {item.path for item in inventory.skipped_files if item.reason == "file_too_large"}
+    oversized_paths.update(record.rel_path for record in inventory.files if record.size_bytes > DEFAULT_MAX_FILE_BYTES)
+    minified_paths = {item.path for item in inventory.skipped_files if item.reason == "minified_file"}
+    for rel_path in sorted(oversized_paths | minified_paths):
+        path = Path(rel_path)
+        if path.suffix.lower() not in _JS_EXTENSIONS:
             continue
-        if deadline_reached(item.path):
+        if deadline_reached(rel_path):
             break
-        head = _read_head(inventory.root, path)
-        expired = deadline_reached(item.path)
+        minimum_size = 0 if rel_path in oversized_paths else DEFAULT_MAX_FILE_BYTES + 1
+        head = _read_head(inventory.root, path, minimum_size=minimum_size)
+        expired = deadline_reached(rel_path)
         if head:
             signature = None
             if not expired and b"\x00" not in head:
                 signature = _signature(head)
-                expired = deadline_reached(item.path)
+                expired = deadline_reached(rel_path)
             inspected.append(OversizedJsPrefix(
-                item.path, hashlib.sha256(head).hexdigest(), None if expired else signature,
+                rel_path, hashlib.sha256(head).hexdigest(), None if expired else signature,
             ))
         if expired:
             break

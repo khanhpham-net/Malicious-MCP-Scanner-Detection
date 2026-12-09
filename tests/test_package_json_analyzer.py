@@ -47,6 +47,61 @@ class PackageJsonAnalyzerTests(unittest.TestCase):
         self.assertEqual(paths["install_hooks"], {"build/setup.js"})
         self.assertEqual(extract_manifest_target_paths(payload, max_depth=2)["install_hooks"], set())
 
+    def test_npm_run_traces_implicit_pre_and_post_scripts_within_hop_budget(self) -> None:
+        manifest = {"scripts": {
+            "install": "npm run outer",
+            "outer": "npm run middle",
+            "middle": "npm run setup",
+            "presetup": "node pre.js && npm run install",
+            "setup": "node main.js",
+            "postsetup": "node post.js && npm run too-deep",
+            "too-deep": "node too-deep.js",
+        }}
+        expected = {"pre.js", "main.js", "post.js"}
+        self.assertEqual(extract_manifest_target_paths(manifest)["install_hooks"], expected)
+        self.assertEqual(extract_manifest_target_paths(manifest, max_depth=2)["install_hooks"], set())
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "package.json").write_text(json.dumps(manifest), encoding="utf-8")
+            for name in expected:
+                (root / name).write_text("exports.ready = true;\n", encoding="utf-8")
+            result = analyze_package_json_files(collect_source_inventory(root), server_id="srv:implicit-hooks")
+
+        self.assertEqual(result.status, "complete")
+        self.assertEqual(result.install_hook_paths, expected)
+        self.assertEqual(set(result.install_script_provenance), expected)
+        for traces in result.install_script_provenance.values():
+            self.assertEqual([trace["hook"] for trace in traces], ["install"])
+
+    def test_nested_manifest_admits_minified_targets_within_snapshot(self) -> None:
+        shared_path = "packages/shared/entry.min.js"
+        build_path = "packages/app/dist/local.min.js"
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in (shared_path, build_path):
+                path = root / name
+                path.parent.mkdir(parents=True)
+                path.write_bytes(b"x;" * 800)
+            manifest = {
+                "main": "../shared/entry.min.js",
+                "module": "./dist/local.min.js",
+                "scripts": {"install": "node ../shared/entry.min.js && node ../../../outside.js"},
+            }
+            manifest_path = "packages/app/package.json"
+            (root / manifest_path).write_text(json.dumps(manifest), encoding="utf-8")
+            (root / "packages/app/source.js").write_text("exports.ready = true;\n", encoding="utf-8")
+
+            inventory = collect_source_inventory(root)
+            result = analyze_package_json_files(inventory, server_id="srv:nested-manifest")
+
+        self.assertEqual(result.entrypoint_paths, {shared_path, build_path})
+        self.assertEqual(result.install_hook_paths, {shared_path})
+        [trace] = result.install_script_provenance[shared_path]
+        self.assertEqual((trace["manifest"], trace["hook"]), (manifest_path, "install"))
+        self.assertEqual(inventory.skipped_files, [])
+        self.assertEqual([item["reason"] for item in result.diagnostics], ["path_escape_outside_snapshot"])
+
     def test_host_data_transfer_detects_upload_and_delegated_fingerprints(self) -> None:
         manifest = {
             "scripts": {

@@ -202,7 +202,9 @@ def _included_npm_build_dirs(
                 raw = stream.read(max_file_bytes + 1)
             payload = json.loads(raw.decode("utf-8")) if len(raw) <= max_file_bytes else None
             if isinstance(payload, dict):
-                manifest_paths = extract_manifest_target_paths(payload)
+                manifest_paths = extract_manifest_target_paths(
+                    payload, manifest_rel_path=pkg_path.relative_to(root_resolved).as_posix()
+                )
                 targets = manifest_paths["entrypoints"] | manifest_paths["install_hooks"]
                 # Preserve browser-based build-directory inclusion for existing npm snapshots.
                 build_paths = [
@@ -218,12 +220,15 @@ def _included_npm_build_dirs(
     except (OSError, ValueError, RecursionError):
         pass
 
-    referenced = {target.partition("/")[0] for target in targets.union(build_paths)} & present_build_dirs
+    manifest_dir = current_dir.relative_to(root_resolved).as_posix()
+    manifest_prefix = "" if manifest_dir == "." else f"{manifest_dir}/"
+    build_paths.extend(
+        target.removeprefix(manifest_prefix) for target in targets if target.startswith(manifest_prefix)
+    )
+    referenced = {target.partition("/")[0] for target in build_paths} & present_build_dirs
     if not referenced and not has_src_dir and not has_direct_code:
         referenced = present_build_dirs
-    return referenced, {
-        (current_dir / target).relative_to(root_resolved).as_posix() for target in targets
-    }
+    return referenced, targets
 
 
 @dataclass(frozen=True)

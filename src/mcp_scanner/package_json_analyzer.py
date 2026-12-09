@@ -215,16 +215,17 @@ class _Operand:
     fingerprints: frozenset[str]
 
 
-def _shell_command_segments(cmd: str) -> tuple[list[tuple[list[_Operand], str, str | None]], bool]:
+def _shell_command_segments(cmd: str) -> tuple[list[tuple[list[_Operand], str, str | None, bool]], bool]:
     """Return completed simple commands and whether the entire shell string was parsed."""
     if len(cmd) > _MAX_SHELL_COMMAND_CHARS:
         return [], False
-    commands: list[tuple[list[_Operand], str, str | None]] = []
+    commands: list[tuple[list[_Operand], str, str | None, bool]] = []
     operands: list[_Operand] = []
     parts: list[str] = []
     fingerprints: set[str] = set()
     redirect: str | None = None
     stdout_path: str | None = None
+    stdin_redirected = False
     for match in _SHELL_PART_RE.finditer(cmd):
         part = match[0]
         if part in {"'", '"', "(", ")", "\x60", "<<"}:
@@ -245,10 +246,12 @@ def _shell_command_segments(cmd: str) -> tuple[list[tuple[list[_Operand], str, s
                 redirect = None
             if redirection:
                 redirect = part
+                stdin_redirected |= part in {"<", "0<"}
             if separator:
                 redirect = None
-                commands.append((operands, part, stdout_path))
+                commands.append((operands, part, stdout_path, stdin_redirected))
                 stdout_path = None
+                stdin_redirected = False
                 operands = []
         elif part.startswith("'"):
             parts.append(part[1:-1])
@@ -276,7 +279,7 @@ def _shell_command_segments(cmd: str) -> tuple[list[tuple[list[_Operand], str, s
         elif redirect in {">", ">>", "1>", "1>>", ">&", "1>&"}:
             stdout_path = "".join(parts)
     if operands:
-        commands.append((operands, "", stdout_path))
+        commands.append((operands, "", stdout_path, stdin_redirected))
     return commands, True
 
 
@@ -298,7 +301,7 @@ def _extract_local_script_targets(
     """Extract local script paths invoked by install-time interpreters without executing cmd."""
     segments, _ = _shell_command_segments(cmd)
     return _local_script_targets(
-        (operands for operands, _, _ in segments if operands),
+        (operands for operands, _, _, _ in segments if operands),
         defined_scripts=defined_scripts,
         referenced_scripts_out=referenced_scripts_out,
     )
@@ -325,7 +328,13 @@ def _local_script_targets(
                         and script_name in defined_scripts
                         and referenced_scripts_out is not None
                     ):
-                        referenced_scripts_out.append(script_name)
+                        if prog == "npm" and sub in {"run", "run-script"}:
+                            referenced_scripts_out.extend(
+                                name for name in (f"pre{script_name}", script_name, f"post{script_name}")
+                                if name in defined_scripts
+                            )
+                        else:
+                            referenced_scripts_out.append(script_name)
                 elif (
                     prog == "yarn"
                     and defined_scripts is not None
@@ -458,7 +467,7 @@ def _walk_script_commands(
         if not isinstance(cmd, str) or not cmd.strip():
             continue
         segments, complete = _shell_command_segments(cmd)
-        commands = [operands for operands, _, _ in segments if operands]
+        commands = [operands for operands, _, _, _ in segments if operands]
         references: list[str] = []
         targets = _local_script_targets(
             commands, defined_scripts=scripts, referenced_scripts_out=references
@@ -510,11 +519,13 @@ def _manifest_entrypoint_strings(
             yield from targets
 
 
-def extract_manifest_target_paths(payload: dict, *, max_depth: int = 3) -> dict[str, set[str]]:
-    """Return literal entrypoints and install script paths relative to the manifest directory."""
+def extract_manifest_target_paths(
+    payload: dict, *, manifest_rel_path: str = "package.json", max_depth: int = 3,
+) -> dict[str, set[str]]:
+    """Resolve literal manifest entrypoints and install scripts to snapshot-relative paths."""
     targets: dict[str, set[str]] = {"entrypoints": set(), "install_hooks": set()}
     for raw_path in _manifest_entrypoint_strings(payload, max_depth=max_depth):
-        path, _ = _resolve_script_rel_path("package.json", raw_path)
+        path, _ = _resolve_script_rel_path(manifest_rel_path, raw_path)
         if path is not None:
             targets["entrypoints"].add(path)
     scripts = payload.get("scripts")
@@ -522,7 +533,7 @@ def extract_manifest_target_paths(payload: dict, *, max_depth: int = 3) -> dict[
         for hook in _INSTALL_LIFECYCLE_HOOKS:
             for _, _, paths, _ in _walk_script_commands(scripts, hook, max_depth=max_depth):
                 for raw_path in paths:
-                    path, _ = _resolve_script_rel_path("package.json", raw_path)
+                    path, _ = _resolve_script_rel_path(manifest_rel_path, raw_path)
                     if path is not None:
                         targets["install_hooks"].add(path)
     return targets
