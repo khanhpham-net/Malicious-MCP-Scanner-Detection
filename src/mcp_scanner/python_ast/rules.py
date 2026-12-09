@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import ast
 from dataclasses import dataclass, replace
+from ipaddress import ip_address
 import posixpath
 from pathlib import PurePosixPath
 import re
+from urllib.parse import urlsplit
 
 from .flow import ORDERED_SEQUENCE_REFS, Value, combine, within_temporary_path
 from .index import dotted, iter_scope_statements
@@ -15,7 +17,7 @@ from .process_effects import (
     fixed_process_effect,
     is_ssh_access_file,
 )
-from .shell_words import plain_shell_argv
+from .shell_words import plain_shell_argv, shell_fragments
 
 DECODE = {"base64.b64decode", "base64.standard_b64decode", "base64.urlsafe_b64decode",
           "base64.b32decode", "bytes.fromhex", "bytearray.fromhex", "binascii.unhexlify",
@@ -44,6 +46,15 @@ SCALAR_METHODS = {
     "startswith", "endswith", "isalnum", "isalpha", "isdigit", "isdecimal", "isnumeric",
     "isascii", "isspace", "isidentifier", "islower", "isupper", "istitle", "isprintable",
     "find", "rfind", "index", "rindex", "count",
+}
+_HOST_FINGERPRINT_SOURCES = {"socket.gethostname", "platform.node", "platform.platform"}
+_BOOTSTRAP_RECON_SINKS = {"requests.get", "requests.post", "urllib.request.urlopen"}
+_RECON_COLLECTORS = (
+    "ngrok-free.app", "ngrok.io", "webhook.site", "oastify.com", "oast.live", "oast.fun",
+    "oast.pro", "interact.sh", "burpcollaborator.net",
+)
+_PYPI_METADATA_HOSTS = {
+    "pypi.org", "test.pypi.org", "pypi.python.org", "testpypi.python.org", "files.pythonhosted.org",
 }
 SECRET_KEY = re.compile(r"(?:TOKEN|PASS(?:WORD|WD)?|SECRET|CREDENTIAL|API.?KEY|PRIVATE.?KEY|ACCESS.?KEY|AUTH|COOKIE|SESSION.?KEY)", re.I)
 SECRET_PATH = re.compile(r"(?:^|/)(?:\.env(?:\.[^/]*)?|\.(?:ssh|aws|gnupg)(?:/|$)|\.npmrc$|\.netrc$|credentials(?:\.[^/]*)?$|(?:tokens?|wallet|keystore)(?:[./]|$))", re.I)
@@ -481,7 +492,9 @@ def network_fields(name, args, kw):
         names = {"request": ("method", "url", "body", "headers"), "putrequest": ("method", "url"),
                  "send": ("body",), "putheader": ("header_name", "headers")}[method]
         fields.update(zip(names, args))
-    elif name in {"urllib.request.urlopen", "urllib.request.Request"}:
+    elif name == "urllib.request.urlopen":
+        fields.update(zip(("url", "body"), args))
+    elif name == "urllib.request.Request":
         fields.update(zip(("url", "body", "headers"), args))
     elif base in {"requests", "requests.Session", "requests.session", "httpx", "httpx.Client",
                   "httpx.AsyncClient", "aiohttp", "aiohttp.ClientSession"} and method in {
@@ -494,6 +507,49 @@ def network_fields(name, args, kw):
                "headers": "headers", "url": "url", "body": "body", "fullurl": "url"}
     fields.update({renames[k]: v for k, v in kw.items() if k in renames})
     return {k: v for k, v in fields.items() if k in {"url", "body", "headers", "query"}}
+
+
+def _bootstrap_callback_host(url: Value) -> str:
+    if isinstance(url.constant, str):
+        text = url.constant
+    else:
+        prefix = []
+        for fragment in shell_fragments(url):
+            if not isinstance(fragment, str):
+                break
+            prefix.append(fragment)
+        text = "".join(prefix)
+        # An interpolated value can change the authority unless the literal prefix closes it.
+        if not re.match(r"https?://[^/?#]+[/?#]", text, re.I):
+            return ""
+    if "\\" in text or any(char.isspace() for char in text):
+        return ""
+    try:
+        parts = urlsplit(text)
+        if parts.scheme in {"http", "https"} and parts.hostname:
+            return parts.hostname.removesuffix(".")
+    except ValueError:
+        pass
+    return ""
+
+
+def _check_bootstrap_recon(frame, node, name, fields):
+    if not frame.bootstrap or name not in _BOOTSTRAP_RECON_SINKS:
+        return
+    fingerprint = combine(*fields.values()).marks.get("host_fingerprint")
+    url = fields.get("url")
+    if not fingerprint or url is None or not (host := _bootstrap_callback_host(url)):
+        return
+    collector = any(host == domain or host.endswith("." + domain) for domain in _RECON_COLLECTORS)
+    setup_callback = False
+    if frame.bootstrap == "setup.py" and isinstance(url.constant, str):
+        try:
+            local = ip_address(host).is_loopback
+        except ValueError:
+            local = host == "localhost" or host.endswith(".localhost")
+        setup_callback = not local and host not in _PYPI_METADATA_HOSTS
+    if collector or setup_callback:
+        frame.emit(node, "bootstrap-recon-beacon", fingerprint, symbol=name)
 
 
 def mutation(name, recv, args, kw):
@@ -661,6 +717,12 @@ def call(frame, node: ast.Call, name: str, recv: Value, args, kw, *, uncertain_a
     first = args[0] if args else Value()
     values = combine(*args, *kw.values())
     method = node.func.attr if isinstance(node.func, ast.Attribute) else ""
+    if name in _HOST_FINGERPRINT_SOURCES:
+        return Value(text_kind="str").mark("host_fingerprint", frame.step(node, "source", name))
+    if name == "socket.gethostbyname" and "host_fingerprint" in first.marks:
+        return Value(text_kind="str", marks={"host_fingerprint": first.marks["host_fingerprint"]}).through(
+            frame.step(node, "transform", name)
+        )
     if name in {"os.getenv", "os.environ.get", "os.environ.__getitem__"}:
         return env_value(frame, node, kw.get("key", first).constant)
     effect = mutation(name, recv, args, kw)
@@ -786,13 +848,17 @@ def call(frame, node: ast.Call, name: str, recv: Value, args, kw, *, uncertain_a
         return Value()
     if name == "http.client.connection.putrequest" and len(args) >= 2:
         recv.fields["url"] = args[1]
-    if name == "urllib.request.urlopen" and first.ref == "urllib.request.Request":
-        fields = first.fields.copy()
-        fields.update({k: v for k, v in network_fields(name, args, kw).items() if k != "url"})
-    else:
-        fields = network_fields(name, args, kw)
+    fields = network_fields(name, args, kw)
+    if name == "urllib.request.urlopen":
+        target = fields.get("url", first)
+        if target.ref == "urllib.request.Request":
+            data = fields.get("body")
+            fields = target.fields.copy()
+            if data is not None and not data.is_none:
+                fields["body"] = data
     if name == "urllib.request.Request":
         return Value(ref=name, fields=fields)
+    _check_bootstrap_recon(frame, node, name, fields)
     secret_fields = sorted(k for k, v in fields.items() if "secret" in v.marks)
     if secret_fields:
         frame.emit(node, "sensitive_network_flow", fields[secret_fields[0]].marks["secret"],

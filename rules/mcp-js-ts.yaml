@@ -1625,6 +1625,496 @@ rules:
                               const { ..., Socket, ... } = require("node:net")
                               ...
 
+  - id: mcp-js-install-recon-beacon
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Host fingerprint data flows into an outbound request to a recognized collector. The scanner requires install hook provenance for the sink file."
+    metadata:
+      category: supply_chain
+      kind: malicious_behavior
+      mcp_surface: A3
+      behavior_class: install_recon_beacon
+      remediation: "Remove host fingerprint collection and outbound callbacks from package install scripts."
+    mode: taint
+    pattern-sources:
+      - exact: true
+        patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern: $MODULE.$METHOD(...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import $MODULE from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          import * as $MODULE from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const $MODULE = require("$PACKAGE")
+                          ...
+                      - pattern-inside: |
+                          let $MODULE = require("$PACKAGE")
+                          ...
+                      - pattern-inside: |
+                          var $MODULE = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $MODULE, ...) { ... }
+                  - pattern-not-inside: (..., $MODULE, ...) => { ... }
+              - pattern: require("$PACKAGE").$METHOD(...)
+              - patterns:
+                  - pattern: $METHOD(...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $METHOD, ... } from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const { ..., $METHOD, ... } = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $METHOD, ...) { ... }
+                  - pattern-not-inside: (..., $METHOD, ...) => { ... }
+              - patterns:
+                  - pattern: $ALIAS(...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $METHOD as $ALIAS, ... } from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const { ..., $METHOD: $ALIAS, ... } = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $ALIAS, ...) { ... }
+                  - pattern-not-inside: (..., $ALIAS, ...) => { ... }
+          - metavariable-regex:
+              metavariable: $PACKAGE
+              regex: '^[''"]?(?:node:)?os[''"]?$'
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: '^(?:hostname|userInfo|homedir|networkInterfaces)$'
+      - exact: true
+        patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern: $MODULE.$METHOD(...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import $MODULE from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          import * as $MODULE from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const $MODULE = require("$PACKAGE")
+                          ...
+                      - pattern-inside: |
+                          let $MODULE = require("$PACKAGE")
+                          ...
+                      - pattern-inside: |
+                          var $MODULE = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $MODULE, ...) { ... }
+                  - pattern-not-inside: (..., $MODULE, ...) => { ... }
+              - pattern: require("$PACKAGE").$METHOD(...)
+              - patterns:
+                  - pattern: $METHOD(...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $METHOD, ... } from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const { ..., $METHOD, ... } = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $METHOD, ...) { ... }
+                  - pattern-not-inside: (..., $METHOD, ...) => { ... }
+              - patterns:
+                  - pattern: $ALIAS(...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $METHOD as $ALIAS, ... } from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const { ..., $METHOD: $ALIAS, ... } = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $ALIAS, ...) { ... }
+                  - pattern-not-inside: (..., $ALIAS, ...) => { ... }
+          - metavariable-regex:
+              metavariable: $PACKAGE
+              regex: '^[''"]?(?:node:)?dns[''"]?$'
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: '^getServers$'
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern: $FETCH(...)
+                  - metavariable-regex:
+                      metavariable: $FETCH
+                      regex: '^fetch$'
+                  - pattern-not-inside: function $FN(..., $FETCH, ...) { ... }
+                  - pattern-not-inside: (..., $FETCH, ...) => { ... }
+                  - pattern-not-inside: |
+                      function $FETCH(...) { ... }
+                      ...
+                  - pattern-not-inside: |
+                      const $FETCH = ...
+                      ...
+              - patterns:
+                  - pattern-either:
+                      - patterns:
+                          - pattern: $MODULE.$METHOD(...)
+                          - pattern-either:
+                              - pattern-inside: |
+                                  import $MODULE from "$PACKAGE"
+                                  ...
+                              - pattern-inside: |
+                                  import * as $MODULE from "$PACKAGE"
+                                  ...
+                              - pattern-inside: |
+                                  const $MODULE = require("$PACKAGE")
+                                  ...
+                              - pattern-inside: |
+                                  let $MODULE = require("$PACKAGE")
+                                  ...
+                              - pattern-inside: |
+                                  var $MODULE = require("$PACKAGE")
+                                  ...
+                          - pattern-not-inside: function $FN(..., $MODULE, ...) { ... }
+                          - pattern-not-inside: (..., $MODULE, ...) => { ... }
+                      - pattern: require("$PACKAGE").$METHOD(...)
+                      - patterns:
+                          - pattern: $METHOD(...)
+                          - pattern-either:
+                              - pattern-inside: |
+                                  import { ..., $METHOD, ... } from "$PACKAGE"
+                                  ...
+                              - pattern-inside: |
+                                  const { ..., $METHOD, ... } = require("$PACKAGE")
+                                  ...
+                          - pattern-not-inside: function $FN(..., $METHOD, ...) { ... }
+                          - pattern-not-inside: (..., $METHOD, ...) => { ... }
+                      - patterns:
+                          - pattern: $ALIAS(...)
+                          - pattern-either:
+                              - pattern-inside: |
+                                  import { ..., $METHOD as $ALIAS, ... } from "$PACKAGE"
+                                  ...
+                              - pattern-inside: |
+                                  const { ..., $METHOD: $ALIAS, ... } = require("$PACKAGE")
+                                  ...
+                          - pattern-not-inside: function $FN(..., $ALIAS, ...) { ... }
+                          - pattern-not-inside: (..., $ALIAS, ...) => { ... }
+                  - metavariable-regex:
+                      metavariable: $PACKAGE
+                      regex: '^[''"]?(?:node:)?https?[''"]?$'
+                  - metavariable-regex:
+                      metavariable: $METHOD
+                      regex: '^(?:get|request)$'
+              - patterns:
+                  - pattern-either:
+                      - patterns:
+                          - pattern: $MODULE.$METHOD(...)
+                          - pattern-either:
+                              - pattern-inside: |
+                                  import $MODULE from "$PACKAGE"
+                                  ...
+                              - pattern-inside: |
+                                  import * as $MODULE from "$PACKAGE"
+                                  ...
+                              - pattern-inside: |
+                                  const $MODULE = require("$PACKAGE")
+                                  ...
+                              - pattern-inside: |
+                                  let $MODULE = require("$PACKAGE")
+                                  ...
+                              - pattern-inside: |
+                                  var $MODULE = require("$PACKAGE")
+                                  ...
+                          - pattern-not-inside: function $FN(..., $MODULE, ...) { ... }
+                          - pattern-not-inside: (..., $MODULE, ...) => { ... }
+                      - pattern: require("$PACKAGE").$METHOD(...)
+                      - patterns:
+                          - pattern: $METHOD(...)
+                          - pattern-either:
+                              - pattern-inside: |
+                                  import { ..., $METHOD, ... } from "$PACKAGE"
+                                  ...
+                              - pattern-inside: |
+                                  const { ..., $METHOD, ... } = require("$PACKAGE")
+                                  ...
+                          - pattern-not-inside: function $FN(..., $METHOD, ...) { ... }
+                          - pattern-not-inside: (..., $METHOD, ...) => { ... }
+                      - patterns:
+                          - pattern: $ALIAS(...)
+                          - pattern-either:
+                              - pattern-inside: |
+                                  import { ..., $METHOD as $ALIAS, ... } from "$PACKAGE"
+                                  ...
+                              - pattern-inside: |
+                                  const { ..., $METHOD: $ALIAS, ... } = require("$PACKAGE")
+                                  ...
+                          - pattern-not-inside: function $FN(..., $ALIAS, ...) { ... }
+                          - pattern-not-inside: (..., $ALIAS, ...) => { ... }
+                  - metavariable-regex:
+                      metavariable: $PACKAGE
+                      regex: '^[''"]?axios[''"]?$'
+                  - metavariable-regex:
+                      metavariable: $METHOD
+                      regex: '^(?:get|post|put|patch|delete|head|options|request|postForm|putForm|patchForm)$'
+          - pattern-either:
+              - patterns:
+                  - pattern: $SINK($DEST, ...)
+                  - metavariable-comparison:
+                      metavariable: $DEST
+                      comparison: >-
+                        re.match("(?i)^https?://(?:[a-z0-9-]+\\.)*(?:webhook\\.site|oast\\.(?:live|fun|pro)|oastify\\.com|interact\\.sh|ngrok-free\\.app|burpcollaborator\\.net)\\.?(?::[0-9]+)?(?:[/?#]|$)", $DEST)
+              - patterns:
+                  - pattern: $SINK($DEST, ...)
+                  - metavariable-regex:
+                      metavariable: $DEST
+                      regex: '(?i)^[''"`]https?://(?:[a-z0-9-]+\.)*(?:webhook\.site|oast\.(?:live|fun|pro)|oastify\.com|interact\.sh|ngrok-free\.app|burpcollaborator\.net)\.?(?::[0-9]+)?(?:[/?#]|[''"`]$)'
+      - patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern: $MODULE.$METHOD(...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import $MODULE from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          import * as $MODULE from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const $MODULE = require("$PACKAGE")
+                          ...
+                      - pattern-inside: |
+                          let $MODULE = require("$PACKAGE")
+                          ...
+                      - pattern-inside: |
+                          var $MODULE = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $MODULE, ...) { ... }
+                  - pattern-not-inside: (..., $MODULE, ...) => { ... }
+              - pattern: require("$PACKAGE").$METHOD(...)
+              - patterns:
+                  - pattern: $METHOD(...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $METHOD, ... } from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const { ..., $METHOD, ... } = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $METHOD, ...) { ... }
+                  - pattern-not-inside: (..., $METHOD, ...) => { ... }
+              - patterns:
+                  - pattern: $ALIAS(...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $METHOD as $ALIAS, ... } from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const { ..., $METHOD: $ALIAS, ... } = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $ALIAS, ...) { ... }
+                  - pattern-not-inside: (..., $ALIAS, ...) => { ... }
+          - metavariable-regex:
+              metavariable: $PACKAGE
+              regex: '^[''"]?(?:node:)?https?[''"]?$'
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: '^(?:get|request)$'
+          - pattern-either:
+              - pattern: '$SINK({ ..., hostname: $HOST, ... }, ...)'
+              - patterns:
+                  - pattern: '$SINK({ ..., host: $HOST, ... }, ...)'
+                  - pattern-not: '$SINK({ ..., hostname: ..., ... }, ...)'
+          - metavariable-comparison:
+              metavariable: $HOST
+              comparison: >-
+                re.match("(?i)^(?:[a-z0-9-]+\\.)*(?:webhook\\.site|oast\\.(?:live|fun|pro)|oastify\\.com|interact\\.sh|ngrok-free\\.app|burpcollaborator\\.net)\\.?(?::[0-9]+)?$", $HOST)
+      - patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern: $MODULE.$METHOD(...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import $MODULE from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          import * as $MODULE from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const $MODULE = require("$PACKAGE")
+                          ...
+                      - pattern-inside: |
+                          let $MODULE = require("$PACKAGE")
+                          ...
+                      - pattern-inside: |
+                          var $MODULE = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $MODULE, ...) { ... }
+                  - pattern-not-inside: (..., $MODULE, ...) => { ... }
+              - pattern: require("$PACKAGE").$METHOD(...)
+              - patterns:
+                  - pattern: $METHOD(...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $METHOD, ... } from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const { ..., $METHOD, ... } = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $METHOD, ...) { ... }
+                  - pattern-not-inside: (..., $METHOD, ...) => { ... }
+              - patterns:
+                  - pattern: $ALIAS(...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $METHOD as $ALIAS, ... } from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const { ..., $METHOD: $ALIAS, ... } = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $ALIAS, ...) { ... }
+                  - pattern-not-inside: (..., $ALIAS, ...) => { ... }
+          - metavariable-regex:
+              metavariable: $PACKAGE
+              regex: '^[''"]?axios[''"]?$'
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: '^(?:get|post|put|patch|delete|head|options|request|postForm|putForm|patchForm)$'
+          - pattern-either:
+              - patterns:
+                  - pattern: '$SINK({ ..., url: $DEST, ... }, ...)'
+                  - metavariable-comparison:
+                      metavariable: $DEST
+                      comparison: >-
+                        re.match("(?i)^https?://(?:[a-z0-9-]+\\.)*(?:webhook\\.site|oast\\.(?:live|fun|pro)|oastify\\.com|interact\\.sh|ngrok-free\\.app|burpcollaborator\\.net)\\.?(?::[0-9]+)?(?:[/?#]|$)", $DEST)
+              - patterns:
+                  - pattern: '$SINK({ ..., url: $DEST, ... }, ...)'
+                  - metavariable-regex:
+                      metavariable: $DEST
+                      regex: '(?i)^[''"`]https?://(?:[a-z0-9-]+\.)*(?:webhook\.site|oast\.(?:live|fun|pro)|oastify\.com|interact\.sh|ngrok-free\.app|burpcollaborator\.net)\.?(?::[0-9]+)?(?:[/?#]|[''"`]$)'
+      - patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern: $MODULE.$METHOD($DEST, ...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import $MODULE from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          import * as $MODULE from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const $MODULE = require("$PACKAGE")
+                          ...
+                      - pattern-inside: |
+                          let $MODULE = require("$PACKAGE")
+                          ...
+                      - pattern-inside: |
+                          var $MODULE = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $MODULE, ...) { ... }
+                  - pattern-not-inside: (..., $MODULE, ...) => { ... }
+              - pattern: require("$PACKAGE").$METHOD($DEST, ...)
+              - patterns:
+                  - pattern: $METHOD($DEST, ...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $METHOD, ... } from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const { ..., $METHOD, ... } = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $METHOD, ...) { ... }
+                  - pattern-not-inside: (..., $METHOD, ...) => { ... }
+              - patterns:
+                  - pattern: $ALIAS($DEST, ...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $METHOD as $ALIAS, ... } from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const { ..., $METHOD: $ALIAS, ... } = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $ALIAS, ...) { ... }
+                  - pattern-not-inside: (..., $ALIAS, ...) => { ... }
+          - metavariable-regex:
+              metavariable: $PACKAGE
+              regex: '^[''"]?(?:node:)?dns[''"]?$'
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: '^(?:resolve(?:4|6|Any|Caa|Cname|Mx|Naptr|Ns|Ptr|Soa|Srv|Tlsa|Txt)?|lookup)$'
+          - metavariable-regex:
+              metavariable: $DEST
+              regex: '(?i)^[''"`](?:(?:[a-z0-9_-]|\$\{[^{}\r\n]+\})+\.)*(?:webhook\.site|oast\.(?:live|fun|pro)|oastify\.com|interact\.sh|ngrok-free\.app|burpcollaborator\.net)\.?[''"`]?$'
+          - focus-metavariable: $DEST
+      - patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern: $MODULE.$METHOD($DEST, ...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import $MODULE from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          import * as $MODULE from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const $MODULE = require("$PACKAGE")
+                          ...
+                      - pattern-inside: |
+                          let $MODULE = require("$PACKAGE")
+                          ...
+                      - pattern-inside: |
+                          var $MODULE = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $MODULE, ...) { ... }
+                  - pattern-not-inside: (..., $MODULE, ...) => { ... }
+              - pattern: require("$PACKAGE").$METHOD($DEST, ...)
+              - patterns:
+                  - pattern: $METHOD($DEST, ...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $METHOD, ... } from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const { ..., $METHOD, ... } = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $METHOD, ...) { ... }
+                  - pattern-not-inside: (..., $METHOD, ...) => { ... }
+              - patterns:
+                  - pattern: $ALIAS($DEST, ...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $METHOD as $ALIAS, ... } from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const { ..., $METHOD: $ALIAS, ... } = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $ALIAS, ...) { ... }
+                  - pattern-not-inside: (..., $ALIAS, ...) => { ... }
+          - metavariable-regex:
+              metavariable: $PACKAGE
+              regex: '^[''"]?(?:node:)?dns[''"]?$'
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: '^(?:resolve(?:4|6|Any|Caa|Cname|Mx|Naptr|Ns|Ptr|Soa|Srv|Tlsa|Txt)?|lookup)$'
+          - pattern-either:
+              - pattern-inside: |
+                  const $DEST = $HOST
+                  ...
+              - pattern-inside: |
+                  let $DEST = $HOST
+                  ...
+              - pattern-inside: |
+                  var $DEST = $HOST
+                  ...
+          - metavariable-regex:
+              metavariable: $HOST
+              regex: '(?i)^[''"`](?:(?:[a-z0-9_-]|\$\{[^{}\r\n]+\})+\.)*(?:webhook\.site|oast\.(?:live|fun|pro)|oastify\.com|interact\.sh|ngrok-free\.app|burpcollaborator\.net)\.?[''"`]?$'
+          - focus-metavariable: $DEST
+
   - id: mcp-js-sensitive-file-to-network
     languages: [javascript, typescript]
     severity: ERROR
@@ -1674,6 +2164,128 @@ rules:
               - pattern: readFile($P, ..., ($ERR, $DATA) => { ... })
               - pattern: readFile($P, ($ERR, $DATA) => { ... })
     pattern-sinks:
+      - requires: SENSITIVE_DATA
+        patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern: $MODULE.$METHOD($DEST, ...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import $MODULE from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          import * as $MODULE from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const $MODULE = require("$PACKAGE")
+                          ...
+                      - pattern-inside: |
+                          let $MODULE = require("$PACKAGE")
+                          ...
+                      - pattern-inside: |
+                          var $MODULE = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $MODULE, ...) { ... }
+                  - pattern-not-inside: (..., $MODULE, ...) => { ... }
+              - pattern: require("$PACKAGE").$METHOD($DEST, ...)
+              - patterns:
+                  - pattern: $METHOD($DEST, ...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $METHOD, ... } from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const { ..., $METHOD, ... } = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $METHOD, ...) { ... }
+                  - pattern-not-inside: (..., $METHOD, ...) => { ... }
+              - patterns:
+                  - pattern: $ALIAS($DEST, ...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $METHOD as $ALIAS, ... } from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const { ..., $METHOD: $ALIAS, ... } = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $ALIAS, ...) { ... }
+                  - pattern-not-inside: (..., $ALIAS, ...) => { ... }
+          - metavariable-regex:
+              metavariable: $PACKAGE
+              regex: '^[''"]?(?:node:)?dns[''"]?$'
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: '^(?:resolve|resolve4|lookup)$'
+          - metavariable-regex:
+              metavariable: $DEST
+              regex: '(?i)^[''"`](?:(?:[a-z0-9_-]|\$\{[^{}\r\n]+\})+\.)*(?:oast\.(?:fun|live)|oastify\.com|interact\.sh|burpcollaborator\.net)\.?[''"`]?$'
+          - focus-metavariable: $DEST
+      - requires: SENSITIVE_DATA
+        patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern: $MODULE.$METHOD($DEST, ...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import $MODULE from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          import * as $MODULE from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const $MODULE = require("$PACKAGE")
+                          ...
+                      - pattern-inside: |
+                          let $MODULE = require("$PACKAGE")
+                          ...
+                      - pattern-inside: |
+                          var $MODULE = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $MODULE, ...) { ... }
+                  - pattern-not-inside: (..., $MODULE, ...) => { ... }
+              - pattern: require("$PACKAGE").$METHOD($DEST, ...)
+              - patterns:
+                  - pattern: $METHOD($DEST, ...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $METHOD, ... } from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const { ..., $METHOD, ... } = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $METHOD, ...) { ... }
+                  - pattern-not-inside: (..., $METHOD, ...) => { ... }
+              - patterns:
+                  - pattern: $ALIAS($DEST, ...)
+                  - pattern-either:
+                      - pattern-inside: |
+                          import { ..., $METHOD as $ALIAS, ... } from "$PACKAGE"
+                          ...
+                      - pattern-inside: |
+                          const { ..., $METHOD: $ALIAS, ... } = require("$PACKAGE")
+                          ...
+                  - pattern-not-inside: function $FN(..., $ALIAS, ...) { ... }
+                  - pattern-not-inside: (..., $ALIAS, ...) => { ... }
+          - metavariable-regex:
+              metavariable: $PACKAGE
+              regex: '^[''"]?(?:node:)?dns[''"]?$'
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: '^(?:resolve|resolve4|lookup)$'
+          - pattern-either:
+              - pattern-inside: |
+                  const $DEST = $HOST
+                  ...
+              - pattern-inside: |
+                  let $DEST = $HOST
+                  ...
+              - pattern-inside: |
+                  var $DEST = $HOST
+                  ...
+          - metavariable-regex:
+              metavariable: $HOST
+              regex: '(?i)^[''"`](?:(?:[a-z0-9_-]|\$\{[^{}\r\n]+\})+\.)*(?:oast\.(?:fun|live)|oastify\.com|interact\.sh|burpcollaborator\.net)\.?[''"`]?$'
+          - focus-metavariable: $DEST
       - requires: SENSITIVE_DATA
         pattern-either:
           - pattern: fetch($URL, ...)

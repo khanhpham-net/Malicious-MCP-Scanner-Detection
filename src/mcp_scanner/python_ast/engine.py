@@ -63,6 +63,8 @@ RULES = {
                           "Handler launches a process", []),
     "sensitive_network_flow": ("mcp-py-sensitive-network-flow", "S", "semantic_indicator", "high",
                                "Credential data reaches a network operation", ["CWE-200"]),
+    "bootstrap-recon-beacon": ("mcp-py-bootstrap-recon-beacon", "supply_chain", "malicious_behavior", "high",
+                               "Python package bootstrap sends host fingerprint data", []),
     "shell_sensitive_transfer": ("mcp-py-shell-sensitive-transfer", "S", "semantic_indicator", "high",
                                  "A fixed shell command sends credential-bearing data to a network client", ["CWE-200"]),
     "dynamic_code_execution": ("mcp-py-dynamic-code-execution", "dynamic_code_execution",
@@ -116,6 +118,7 @@ REMEDIATION = {
     "audit_logging_disabled": "Keep logging, audit trails, and telemetry enabled in production MCP servers and tune log levels rather than disabling logging globally.",
     "shared_global_context": "Use request-scoped storage or partition shared server state by verified session or tenant identity instead of mutating unpartitioned module-level globals.",
     "S": "Verify the destination and audience before sending credentials; minimize outbound fields.",
+    "supply_chain": "Remove host fingerprint collection and outbound callbacks from package bootstrap code.",
     "dynamic_code_execution": "Use a fixed parser or a trusted callable in place of executing transformed input.",
     "other": "Review the recorded data or process capability and restrict it to the declared purpose.",
 }
@@ -175,10 +178,14 @@ class Engine:
         for module in self.index.by_path.values():
             env = {"__file__": Value(constant=module.path), "__name__": Value(constant=module.name)}
             self.globals[module.name] = env
-            Frame(self, module, env).block(module.tree.body)
+            bootstrap = module.path if (
+                module.path == "setup.py" or PurePosixPath(module.path).name == "__init__.py"
+            ) else None
+            Frame(self, module, env, bootstrap=bootstrap).block(module.tree.body)
             # A file can be an entrypoint as well as an imported module.
             main_env = {**env, "__name__": Value(constant="__main__")}
-            main_frame = Frame(self, module, main_env)
+            # Running setup.py as a script is itself an installation entrypoint.
+            main_frame = Frame(self, module, main_env, bootstrap="setup.py" if bootstrap == "setup.py" else None)
             for stmt in module.tree.body:
                 if isinstance(stmt, ast.If) and any(isinstance(n, ast.Name) and n.id == "__name__"
                                                     for n in ast.walk(stmt.test)):
@@ -289,11 +296,12 @@ class Engine:
 
 class Frame:
     def __init__(self, engine: Engine, module: Module, env, *, reg: Registration | None = None,
-                 calls=(), stack=(), worker_effects=None, control_steps=()):
+                 calls=(), stack=(), worker_effects=None, control_steps=(), bootstrap: str | None = None):
         self.engine, self.mod, self.env = engine, module, env
         self.reg, self.calls, self.stack = reg, calls, stack
         self.worker_effects = worker_effects
         self.control_steps = control_steps
+        self.bootstrap = bootstrap
         self.loops: list[LoopPaths] = []
         self.returns: list[Value] = []
         self.deferred = False
@@ -337,7 +345,7 @@ class Frame:
             limits.append("The MCP constructor import is unverified; the handler's static behavior was inspected.")
         possible = any(step.edge_kind == "possible" for step in trace)
         confidence = 0.65 if possible else (0.85 if severity == "high" else 0.7)
-        if behavior == "audit_logging_disabled":
+        if behavior in {"audit_logging_disabled", "bootstrap-recon-beacon"}:
             mcp_surface = "A3"
         elif behavior == "token_passthrough":
             mcp_surface = "A5"
@@ -960,8 +968,8 @@ class Frame:
         if self.worker_effects is not None:
             if "sys.argv" in self.env:
                 env["sys.argv"] = self.env["sys.argv"]
-            if module is self.mod and "__name__" in self.env:
-                env["__name__"] = self.env["__name__"]
+        if (self.worker_effects is not None or self.bootstrap == "setup.py") and module is self.mod and "__name__" in self.env:
+            env["__name__"] = self.env["__name__"]
         params = [*fn.args.posonlyargs, *fn.args.args]
         env.update({p.arg: Value() for p in [*params, *fn.args.kwonlyargs]})
         defaults = [*zip(reversed(params), reversed(fn.args.defaults)), *zip(fn.args.kwonlyargs, fn.args.kw_defaults)]
@@ -975,7 +983,7 @@ class Frame:
             env[fn.args.vararg.arg] = replace(combine(*rest), ref="tuple", items=rest)
         frame = Frame(self.engine, module, env, reg=self.reg, stack=(*self.stack, key),
                       calls=(*self.calls, step), worker_effects=self.worker_effects,
-                      control_steps=self.control_steps)
+                      control_steps=self.control_steps, bootstrap=self.bootstrap)
         if key in self.engine.index.method_owners and args:
             frame.method_self = args[0]
         if frame.block(fn.body):

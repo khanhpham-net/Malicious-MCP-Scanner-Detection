@@ -229,6 +229,10 @@ def _prefer_finding(a: Finding, b: Finding) -> tuple[Finding, Finding]:
     return a, b
 
 
+def _provenance_path(path: str) -> str:
+    return posixpath.normpath(path.replace("\\", "/"))
+
+
 def _attach_file_provenance(
     findings: list[Finding],
     provenance_map: dict[str, list[dict[str, Any]]],
@@ -239,6 +243,7 @@ def _attach_file_provenance(
     """Attach file-level manifest provenance to confirmed sink findings safely."""
     if not provenance_map:
         return
+    by_path = {_provenance_path(path): entries for path, entries in provenance_map.items()}
     for finding in findings:
         if (
             finding.kind == "capability_info"
@@ -246,7 +251,7 @@ def _attach_file_provenance(
             or finding.sink_span is None
         ):
             continue
-        prov_entries = provenance_map.get(finding.sink_span.path)
+        prov_entries = by_path.get(_provenance_path(finding.sink_span.path))
         if not prov_entries:
             continue
         if source_detector not in finding.evidence_sources:
@@ -1280,6 +1285,12 @@ def run_scan(
     raw_findings.extend(py_data["findings"])
     raw_findings.extend(sg_result.findings)
     raw_findings.extend(p_result.findings)
+    install_script_paths = {_provenance_path(path) for path in pkg_result.install_script_provenance}
+    raw_findings = [
+        finding for finding in raw_findings
+        if finding.rule_id != "mcp-js-install-recon-beacon"
+        or (finding.sink_span is not None and _provenance_path(finding.sink_span.path) in install_script_paths)
+    ]
     findings = deduplicate_findings(
         raw_findings, semgrep_behavior_classes=sg_result.behavior_classes
     )
