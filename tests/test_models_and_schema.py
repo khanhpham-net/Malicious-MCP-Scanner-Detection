@@ -244,6 +244,8 @@ class ModelsAndSchemaTests(unittest.TestCase):
             OwaspMapping(status="mapped", primary_id=None)
 
     def test_scanner_identity_defaults_to_package_version(self) -> None:
+        self.assertEqual(__version__, "1.0.1-rc1")
+        self.assertIn(f'version = "{__version__}"', (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
         self.assertEqual(ScannerIdentity().version, __version__)
         self.assertEqual(ScannerIdentity.from_dict({}).version, __version__)
         provenance = InputProvenance(

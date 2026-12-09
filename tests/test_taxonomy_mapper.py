@@ -263,6 +263,53 @@ def test_phase_two_static_mappings(rule, detector, primary, secondary, llm, atla
         assert review.mitre_atlas_mapping.cisco_aitech_ids == ()
 
 
+_EXFIL_CROSSWALK = ("AITech-8.2", "AISubtech-8.2.3")
+_EXEC_CROSSWALK = ("AISubtech-9.1.1", "AISubtech-12.1.3")
+
+
+@pytest.mark.parametrize("rule,detector,primary,secondary,llm,technique,tactic,cisco", [
+    ("mcp-pkg-lifecycle-host-data-transfer", "package_json_analyzer", 4, (1,), (3,),
+     "AML.T0025", "AML.TA0010", _EXFIL_CROSSWALK),
+    ("mcp-pkg-lifecycle-agent-recon-directive", "package_json_analyzer", 6, (4,), (1, 3),
+     "AML.T0051.001", "AML.TA0005", ("AITech-1.2",)),
+    ("mcp-js-oversized-obfuscated-loader", "js_loader_analyzer", 4, (5,), (3,),
+     "AML.T0050", "AML.TA0005", _EXEC_CROSSWALK),
+    ("mcp-py-install-recon-beacon", "python_ast", 4, (1,), (3,),
+     "AML.T0025", "AML.TA0010", _EXFIL_CROSSWALK),
+    ("mcp-py-bootstrap-recon-beacon", "python_ast", 4, (1,), (3,),
+     "AML.T0025", "AML.TA0010", _EXFIL_CROSSWALK),
+    ("mcp-js-install-recon-beacon", "semgrep_ce", 4, (1,), (3,),
+     "AML.T0025", "AML.TA0010", _EXFIL_CROSSWALK),
+    ("mcp-skill-passworded-installer", "skill_md_analyzer", 4, (), (3,),
+     "AML.T0010.005", "AML.TA0004", ("AISubtech-9.3.1",)),
+    ("mcp-skill-remote-download-exec", "skill_md_analyzer", 5, (4,), (3,),
+     "AML.T0050", "AML.TA0005", _EXEC_CROSSWALK),
+    ("mcp-skill-agent-directive", "skill_md_analyzer", 6, (), (1,),
+     "AML.T0051.001", "AML.TA0005", ("AITech-1.2",)),
+])
+def test_release_artifact_mappings(rule, detector, primary, secondary, llm, technique, tactic, cisco):
+    sources = [detector, "package_json_analyzer"] if detector == "semgrep_ce" else [detector]
+    original = finding(rule, detector=detector, component="bootstrap", evidence_sources=sources)
+    result = mapped(original, f"MCP{primary:02}:2025", technique)
+    assert result.owasp_mapping.secondary_ids == tuple(f"MCP{risk:02}:2025" for risk in secondary)
+    assert result.owasp_mapping.llm_top10_ids == tuple(f"LLM{risk:02}:2025" for risk in llm)
+    assert result.mitre_atlas_mapping.status == "mapped"
+    assert result.mitre_atlas_mapping.tactic_ids == (tactic,)
+    assert result.mitre_atlas_mapping.cisco_aitech_ids == cisco
+    if technique == "AML.T0025":
+        assert result.mitre_atlas_mapping.primary_technique_name == "Exfiltration via Cyber Means"
+
+
+@pytest.mark.parametrize("path", ["index.js", "tests/install.js"])
+def test_js_recon_mapping_requires_install_provenance_and_source_span(path):
+    original = finding("mcp-js-install-recon-beacon", detector="semgrep_ce", sink_span=SourceSpan(path, 4))
+    assert mapped(original, None, None).mitre_atlas_mapping.status == "pending_review"
+    linked = replace(original, evidence_sources=["semgrep_ce", "package_json_analyzer"])
+    assert mapped(linked, "MCP04:2025", "AML.T0025").mitre_atlas_mapping.status == "mapped"
+    missing_span = replace(linked, sink_span=None)
+    assert mapped(missing_span, None, None).mitre_atlas_mapping.status == "pending_review"
+
+
 @pytest.mark.parametrize("surface,component,secondary", [
     ("A4", "tool:inspect", ("AML.T0110.000",)),
     ("A6", "tool:inspect", ()),

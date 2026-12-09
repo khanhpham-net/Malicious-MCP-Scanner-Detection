@@ -28,6 +28,8 @@ _OWASP_NAMES = {
     10: "Context Injection & Over-Sharing",
 }
 _ATLAS = {
+    "AML.T0025": ("Exfiltration via Cyber Means", ("AML.TA0010",)),
+    "AML.T0010.005": ("AI Agent Tool", ("AML.TA0004",)),
     "AML.T0051.001": ("Indirect", ("AML.TA0005",)),
     "AML.T0050": ("Command and Scripting Interpreter", ("AML.TA0005",)),
     "AML.T0110.001": ("Implementation", ("AML.TA0006",)),
@@ -94,6 +96,14 @@ _EXPOSED_SERVICE = _StaticMapping(
 )
 _AUTH_VERIFY = _StaticMapping(7, "The rule identifies disabled verification; exploitation is unobserved.")
 _TOKEN_PASSTHROUGH = _StaticMapping(7, "The rule identifies token passthrough; token theft or replay is unobserved.")
+_EXECUTION_CISCO = ("AISubtech-9.1.1", "AISubtech-12.1.3")
+_INJECTION_CISCO = ("AISubtech-9.1.4", "AISubtech-12.1.3")
+_EXFIL_CISCO = ("AITech-8.2", "AISubtech-8.2.3")
+_INSTALL_BEACON = _StaticMapping(
+    4, "Host fingerprint data reaches a recognized collector in a package installation artifact.",
+    secondary=(1,), llm=("LLM03:2025",), technique="AML.T0025", cisco=_EXFIL_CISCO,
+)
+JS_INSTALL_RECON_RULE = "mcp-js-install-recon-beacon"
 _SEMGREP_MAPPINGS = {
     "mcp-py-sql-injection": _SQL,
     "mcp-js-sql-injection": _SQL,
@@ -109,6 +119,7 @@ _SEMGREP_MAPPINGS = {
         1, "Sensitive data reaches local logging; an external recipient is unverified.", secondary=(8,),
     ),
     "mcp-js-token-passthrough": _TOKEN_PASSTHROUGH,
+    JS_INSTALL_RECON_RULE: _INSTALL_BEACON,
 }
 _KNOWN_SEMGREP = {
     "mcp-shell-input", "mcp-path-traversal-read", "mcp-js-child-process-exec",
@@ -141,13 +152,40 @@ _PYTHON_MAPPINGS = {
     "shared-global-context": _StaticMapping(
         10, "Transport handlers share context; cross-tenant modification or disclosure is unobserved.",
     ),
+    "bootstrap-recon-beacon": _INSTALL_BEACON,
+    "install-recon-beacon": _INSTALL_BEACON,
 }
 _FLOATING_VERSION = _StaticMapping(
     4, "The dependency selector allows a floating version.", llm=("LLM03:2025",), atlas_applicable=False,
 )
-_EXECUTION_CISCO = ("AISubtech-9.1.1", "AISubtech-12.1.3")
-_INJECTION_CISCO = ("AISubtech-9.1.4", "AISubtech-12.1.3")
-_EXFIL_CISCO = ("AITech-8.2", "AISubtech-8.2.3")
+_PACKAGE_MAPPINGS = {
+    "mcp-pkg-lifecycle-host-data-transfer": _StaticMapping(
+        4, "A lifecycle hook transfers host account data or identifiers to an external destination.",
+        secondary=(1,), llm=("LLM03:2025",), technique="AML.T0025", cisco=_EXFIL_CISCO,
+    ),
+    "mcp-pkg-lifecycle-agent-recon-directive": _StaticMapping(
+        6, "Install output directs an assistant to retrieve and report host network information.",
+        secondary=(4,), llm=("LLM01:2025", "LLM03:2025"), technique="AML.T0051.001", cisco=("AITech-1.2",),
+    ),
+}
+_ARTIFACT_MAPPINGS = {
+    ("js_loader_analyzer", "mcp-js-oversized-obfuscated-loader"): _StaticMapping(
+        4, "A distributed JavaScript artifact contains an obfuscated interpreter loader.",
+        secondary=(5,), llm=("LLM03:2025",), technique="AML.T0050", cisco=_EXECUTION_CISCO,
+    ),
+    ("skill_md_analyzer", "mcp-skill-passworded-installer"): _StaticMapping(
+        4, "A skill directs installation or extraction of a password-protected artifact.",
+        llm=("LLM03:2025",), technique="AML.T0010.005", cisco=("AISubtech-9.3.1",),
+    ),
+    ("skill_md_analyzer", "mcp-skill-remote-download-exec"): _StaticMapping(
+        5, "A skill directs an interpreter to execute downloaded or encoded content.",
+        secondary=(4,), llm=("LLM03:2025",), technique="AML.T0050", cisco=_EXECUTION_CISCO,
+    ),
+    ("skill_md_analyzer", "mcp-skill-agent-directive"): _StaticMapping(
+        6, "A skill carries an agent override or covert action instruction.",
+        llm=("LLM01:2025",), technique="AML.T0051.001", cisco=("AITech-1.2",),
+    ),
+}
 
 
 def _owasp(finding: Finding, risk: int, rationale: str, *,
@@ -239,6 +277,11 @@ def _map_p(finding: Finding) -> MitreAtlasMapping:
 def _map_semgrep(finding: Finding) -> MitreAtlasMapping:
     rule = finding.rule_id
     span = finding.sink_span
+    install = "package_json_analyzer" in finding.evidence_sources
+    if rule == JS_INSTALL_RECON_RULE:
+        if not install:
+            return _unmapped("The host fingerprint flow lacks install-hook provenance for its sink file.")
+        return _map_static(finding, _SEMGREP_MAPPINGS[rule])
     if finding.kind == "capability_info" and rule == "mcp-js-sensitive-fs-capability":
         return _capability(finding)
     if span and TEST_PATH_RE.search(span.path.replace("\\", "/")):
@@ -255,7 +298,6 @@ def _map_semgrep(finding: Finding) -> MitreAtlasMapping:
     if not span:
         return _unmapped("No Semgrep sink location was recorded.")
 
-    install = "package_json_analyzer" in finding.evidence_sources
     if rule in {"mcp-js-env-to-network", "mcp-js-sensitive-file-to-network"}:
         _owasp(finding, 1, "The built-in taint rule models a sensitive source flowing to a network sink.",
                secondary=(4,) if install and rule == "mcp-js-sensitive-file-to-network" else ())
@@ -365,6 +407,8 @@ def _map_python(finding: Finding) -> MitreAtlasMapping:
 
 def _map_supply_chain(finding: Finding, frameworks: Sequence[str]) -> MitreAtlasMapping:
     rule = finding.rule_id
+    if finding.detector == "package_json_analyzer" and rule in _PACKAGE_MAPPINGS:
+        return _map_static(finding, _PACKAGE_MAPPINGS[rule])
     if rule == "mcp-pkg-floating-version" and finding.detector == "package_json_analyzer":
         return _map_static(finding, _FLOATING_VERSION)
     if rule in {"mcp-sca-vulnerable-dependency", "mcp-pkg-remote-dependency-spec"}:
@@ -403,6 +447,9 @@ def _map_finding(finding: Finding, frameworks: Sequence[str]) -> MitreAtlasMappi
         return _map_python(finding)
     if finding.detector in {"package_json_analyzer", "sca_osv"}:
         return _map_supply_chain(finding, frameworks)
+    artifact_mapping = _ARTIFACT_MAPPINGS.get((finding.detector, rule))
+    if artifact_mapping is not None:
+        return _map_static(finding, artifact_mapping)
     if finding.detector == "mcp_config_analyzer" and finding.component.startswith("config:") and finding.sink_span:
         if rule in _CONFIG_MAPPINGS:
             return _map_static(finding, _CONFIG_MAPPINGS[rule])

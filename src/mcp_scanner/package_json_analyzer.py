@@ -200,7 +200,7 @@ _SUBSTITUTION = r"\$\([^()]{0,512}\)"
 _REDIRECTION = r"[0-9]*(?:>>?|<)[&]?"
 _SHELL_PART_RE = re.compile(
     rf"""'[^']*'|"(?:\\[\s\S]|[^"\\])*"|{_SUBSTITUTION}|\\[\s"'\\$;&|<>]"""
-    rf"""|(?<![^\s;&|])\#[^\n]*|<<|{_REDIRECTION}|[;&|\n]|[^\S\n]+|[^\s"'\\$;&|()<>\x60]+|."""
+    rf"""|(?<![^\s;&|])\#[^\n]*|<<|{_REDIRECTION}|&&|\|\||[;&|\n]|[^\S\n]+|[^\s"'\\$;&|()<>\x60]+|."""
 )
 _REDIRECTION_RE = re.compile(_REDIRECTION)
 _FINGERPRINT_RE = re.compile(r"\$\(\s*(hostname|uname|whoami|id)(?=\s|\))[^()]*\)")
@@ -215,37 +215,46 @@ class _Operand:
 
 
 def _shell_commands(cmd: str) -> Iterator[list[_Operand]]:
+    for operands, _, _ in _shell_command_segments(cmd):
+        if operands:
+            yield operands
+
+
+def _shell_command_segments(cmd: str) -> Iterator[tuple[list[_Operand], str, str | None]]:
     """Read simple shell commands, preserving quoted operands and literal substitutions."""
     if len(cmd) > _MAX_SHELL_COMMAND_CHARS:
         return
     # Reject unparsed syntax as a whole so it cannot expose a nested command as a new segment.
-    commands: list[list[_Operand]] = []
+    commands: list[tuple[list[_Operand], str, str | None]] = []
     operands: list[_Operand] = []
     parts: list[str] = []
     fingerprints: set[str] = set()
-    redirect = False
+    redirect: str | None = None
+    stdout_path: str | None = None
     for match in _SHELL_PART_RE.finditer(cmd):
         part = match[0]
         if part in {"'", '"', "(", ")", "\x60", "<<"}:
             return
         if part.startswith("#") and not parts:
             continue
-        separator = part in {";", "&", "|", "\n"}
+        separator = part in {";", "&", "|", "&&", "||", "\n"}
         redirection = _REDIRECTION_RE.fullmatch(part) is not None
         if separator or redirection or part.isspace():
             if parts:
-                if not redirect:
+                if redirect is None:
                     operands.append(_Operand("".join(parts), frozenset(fingerprints)))
+                elif redirect in {">", ">>", "1>", "1>>", ">&", "1>&"}:
+                    stdout_path = "".join(parts)
                 parts.clear()
                 fingerprints.clear()
-                redirect = False
+                redirect = None
             if redirection:
-                redirect = True
+                redirect = part
             if separator:
-                redirect = False
-                if operands:
-                    commands.append(operands)
-                    operands = []
+                redirect = None
+                commands.append((operands, part, stdout_path))
+                stdout_path = None
+                operands = []
         elif part.startswith("'"):
             parts.append(part[1:-1])
         elif part.startswith('"'):
@@ -264,10 +273,13 @@ def _shell_commands(cmd: str) -> Iterator[list[_Operand]]:
             fingerprint = _FINGERPRINT_RE.fullmatch(part)
             if fingerprint is not None:
                 fingerprints.add(fingerprint[1])
-    if parts and not redirect:
-        operands.append(_Operand("".join(parts), frozenset(fingerprints)))
+    if parts:
+        if redirect is None:
+            operands.append(_Operand("".join(parts), frozenset(fingerprints)))
+        elif redirect in {">", ">>", "1>", "1>>", ">&", "1>&"}:
+            stdout_path = "".join(parts)
     if operands:
-        commands.append(operands)
+        commands.append((operands, "", stdout_path))
     yield from commands
 
 

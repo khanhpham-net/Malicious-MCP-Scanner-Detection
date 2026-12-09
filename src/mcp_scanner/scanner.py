@@ -47,7 +47,7 @@ from .p_prompt import extract_python_prompt_metadata, extract_python_prompt_mess
 from .p_js import extract_js_surfaces
 from .p_tool_result import extract_python_tool_results
 from .p_relations import analyze_instruction_relations, RELATION_VERSION
-from .taxonomy_mapper import apply_taxonomy_mappings
+from .taxonomy_mapper import JS_INSTALL_RECON_RULE, apply_taxonomy_mappings
 from .js_loader_analyzer import analyze_oversized_js_loaders
 from .mcp_config_analyzer import McpConfigAnalysisResult, analyze_mcp_config_files
 from .package_json_analyzer import PackageJsonAnalysisResult, analyze_package_json_files
@@ -57,6 +57,7 @@ from .semgrep_adapter import (
     discover_default_rule_files,
     scan_inventory_with_semgrep,
 )
+from .skill_md_analyzer import SkillMdAnalysisResult, analyze_skill_md_files
 from .source_inventory import (
     DEFAULT_MAX_FILE_BYTES,
     DEFAULT_MAX_FILES,
@@ -1050,6 +1051,15 @@ def run_scan(
     diagnostics.extend(mcp_cfg_result.diagnostics)
     analysis_boundaries.extend(mcp_cfg_result.analysis_boundaries)
 
+    # Stage 2c: Skill Markdown is a local artifact input, outside MCP P extraction.
+    t0 = time.monotonic()
+    skill_result = (
+        SkillMdAnalysisResult() if strict_p else
+        analyze_skill_md_files(inventory, server_id=resolved_server_id, deadline=deadline)
+    )
+    stage_durations["tier1_skill_md"] = time.monotonic() - t0
+    analysis_boundaries.extend(skill_result.analysis_boundaries)
+
     # Stage 3: Python AST engine (Branch B hook)
     _notify("python_ast:start", "Running Python AST analysis")
     if enable_python_ast:
@@ -1281,6 +1291,7 @@ def run_scan(
     raw_findings.extend(pkg_result.findings)
     raw_findings.extend(loader_findings)
     raw_findings.extend(mcp_cfg_result.findings)
+    raw_findings.extend(skill_result.findings)
     raw_findings.extend(sca_result.findings)
     raw_findings.extend(py_data["findings"])
     raw_findings.extend(sg_result.findings)
@@ -1288,7 +1299,7 @@ def run_scan(
     install_script_paths = {_provenance_path(path) for path in pkg_result.install_script_provenance}
     raw_findings = [
         finding for finding in raw_findings
-        if finding.rule_id != "mcp-js-install-recon-beacon"
+        if finding.rule_id != JS_INSTALL_RECON_RULE
         or (finding.sink_span is not None and _provenance_path(finding.sink_span.path) in install_script_paths)
     ]
     findings = deduplicate_findings(
@@ -1324,6 +1335,8 @@ def run_scan(
         partial_reasons.append("P analysis failed or could not cover static metadata")
     if strict_p and p_result.status == "partial":
         partial_reasons.append("Strict P coverage is incomplete")
+    if skill_result.status == "partial":
+        partial_reasons.append("Skill Markdown analysis reached cutoff deadline")
     if inventory.read_errors:
         partial_reasons.append(f"{len(inventory.read_errors)} file(s) unreadable (IO/AV error)")
     if inventory.skipped_budget:
@@ -1499,6 +1512,7 @@ def run_scan(
         {"name": "source_inventory", "version": __version__, "status": inv_status},
         {"name": "package_json_analyzer", "version": __version__, "status": pkg_result.status},
         {"name": "mcp_config_analyzer", "version": __version__, "status": mcp_cfg_result.status},
+        {"name": "skill_md_analyzer", "version": __version__, "status": skill_result.status},
         {
             "name": "sca_osv",
             "version": __version__,
