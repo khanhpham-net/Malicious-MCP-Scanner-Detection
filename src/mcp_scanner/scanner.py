@@ -48,6 +48,7 @@ from .p_js import extract_js_surfaces
 from .p_tool_result import extract_python_tool_results
 from .p_relations import analyze_instruction_relations, RELATION_VERSION
 from .taxonomy_mapper import apply_taxonomy_mappings
+from .js_loader_analyzer import analyze_oversized_js_loaders
 from .mcp_config_analyzer import McpConfigAnalysisResult, analyze_mcp_config_files
 from .package_json_analyzer import PackageJsonAnalysisResult, analyze_package_json_files
 from .sca_adapter import ScaAnalysisResult, analyze_sca_offline
@@ -62,6 +63,7 @@ from .source_inventory import (
     SourceInventory,
     collect_source_inventory,
     is_mcp_config_path,
+    is_skill_md_path,
 )
 
 DEFAULT_BUDGET_CUTOFF_SECONDS = 50.0
@@ -146,7 +148,7 @@ def _is_profile_source_path(rel_path: str) -> bool:
         return True
     if name.startswith("requirements") and name.endswith(".txt"):
         return True
-    if is_mcp_config_path(rel_path):
+    if is_mcp_config_path(rel_path) or is_skill_md_path(rel_path):
         return True
     return False
 
@@ -943,7 +945,8 @@ def run_scan(
         inventory = collect_source_inventory(
             target,
             input_kind=input_kind,
-            max_file_bytes=max_file_bytes,
+            # Stage 4 stages inventory-approved code, so enforce its file-size ceiling here.
+            max_file_bytes=min(max_file_bytes, DEFAULT_MAX_FILE_BYTES),
             max_files=max_files,
             deadline=deadline,
         )
@@ -1017,6 +1020,16 @@ def run_scan(
     )
     diagnostics.extend(pkg_result.diagnostics)
     analysis_boundaries.extend(pkg_result.analysis_boundaries)
+
+    t0 = time.monotonic()
+    loader_findings = analyze_oversized_js_loaders(
+        inventory,
+        server_id=resolved_server_id,
+        has_install_hook=bool(pkg_result.install_hook_paths or pkg_result.install_script_provenance),
+        deadline=deadline,
+        analysis_boundaries=analysis_boundaries,
+    )
+    stage_durations["tier1_js_loader_heads"] = time.monotonic() - t0
 
     # Stage 2b: MCP launcher configuration static analysis
     _notify("mcp_config:start", "Inspecting MCP launcher configurations")
@@ -1261,6 +1274,7 @@ def run_scan(
     t0 = time.monotonic()
     raw_findings: list[Finding] = []
     raw_findings.extend(pkg_result.findings)
+    raw_findings.extend(loader_findings)
     raw_findings.extend(mcp_cfg_result.findings)
     raw_findings.extend(sca_result.findings)
     raw_findings.extend(py_data["findings"])

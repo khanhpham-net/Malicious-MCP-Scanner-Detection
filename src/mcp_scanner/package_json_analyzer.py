@@ -7,12 +7,16 @@ npm or any target code, and without leaking raw script literals into reports.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import posixpath
 import re
 import time
+from collections import deque
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from .models import (
     AnalysisBoundary,
@@ -24,7 +28,8 @@ from .models import (
     make_finding_id,
     make_root_cause_group_id,
 )
-from .source_inventory import SourceFileRecord, SourceInventory
+if TYPE_CHECKING:
+    from .source_inventory import SourceFileRecord, SourceInventory
 
 LIFECYCLE_HOOKS: frozenset[str] = frozenset(
     {
@@ -188,10 +193,91 @@ _REMOTE_DEP_PREFIXES: tuple[tuple[str, str], ...] = (
 _INLINE_CODE_FLAGS: frozenset[str] = frozenset(
     {"-e", "--eval", "-p", "--print", "-c", "-m", "-enc", "-encodedcommand"}
 )
-_CMD_SPLIT_RE = re.compile(r"(?:&&|\|\||[;|\n])")
-_TOKEN_RE = re.compile(r"""'([^']*)'|"([^"]*)"|(\S+)""")
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _SUPPORTED_SCRIPT_LANGUAGES: frozenset[str] = frozenset({"javascript", "typescript", "python"})
+_MAX_SHELL_COMMAND_CHARS = 65_536
+_SUBSTITUTION = r"\$\([^()]{0,512}\)"
+_REDIRECTION = r"[0-9]*(?:>>?|<)[&]?"
+_SHELL_PART_RE = re.compile(
+    rf"""'[^']*'|"(?:\\[\s\S]|[^"\\])*"|{_SUBSTITUTION}|\\[\s"'\\$;&|<>]"""
+    rf"""|(?<![^\s;&|])\#[^\n]*|<<|{_REDIRECTION}|[;&|\n]|[^\S\n]+|[^\s"'\\$;&|()<>\x60]+|."""
+)
+_REDIRECTION_RE = re.compile(_REDIRECTION)
+_FINGERPRINT_RE = re.compile(r"\$\(\s*(hostname|uname|whoami|id)(?=\s|\))[^()]*\)")
+_DOUBLE_QUOTED_ESCAPE_RE = re.compile(r'\\(["\\$\x60\n])')
+_ACTIVE_FINGERPRINT_RE = re.compile(r"\\[\s\S]|" + _FINGERPRINT_RE.pattern)
+
+
+@dataclass(frozen=True)
+class _Operand:
+    value: str
+    fingerprints: frozenset[str]
+
+
+def _shell_commands(cmd: str) -> Iterator[list[_Operand]]:
+    """Read simple shell commands, preserving quoted operands and literal substitutions."""
+    if len(cmd) > _MAX_SHELL_COMMAND_CHARS:
+        return
+    # Reject unparsed syntax as a whole so it cannot expose a nested command as a new segment.
+    commands: list[list[_Operand]] = []
+    operands: list[_Operand] = []
+    parts: list[str] = []
+    fingerprints: set[str] = set()
+    redirect = False
+    for match in _SHELL_PART_RE.finditer(cmd):
+        part = match[0]
+        if part in {"'", '"', "(", ")", "\x60", "<<"}:
+            return
+        if part.startswith("#") and not parts:
+            continue
+        separator = part in {";", "&", "|", "\n"}
+        redirection = _REDIRECTION_RE.fullmatch(part) is not None
+        if separator or redirection or part.isspace():
+            if parts:
+                if not redirect:
+                    operands.append(_Operand("".join(parts), frozenset(fingerprints)))
+                parts.clear()
+                fingerprints.clear()
+                redirect = False
+            if redirection:
+                redirect = True
+            if separator:
+                redirect = False
+                if operands:
+                    commands.append(operands)
+                    operands = []
+        elif part.startswith("'"):
+            parts.append(part[1:-1])
+        elif part.startswith('"'):
+            quoted = part[1:-1]
+            # Skip any escape before looking for active substitutions.
+            fingerprints.update(
+                sub[1] for sub in _ACTIVE_FINGERPRINT_RE.finditer(quoted)
+                if sub[1] is not None
+            )
+            parts.append(_DOUBLE_QUOTED_ESCAPE_RE.sub(r"\1", quoted))
+        elif part.startswith("\\") and len(part) > 1:
+            if part != "\\\n":
+                parts.append(part[1:])
+        else:
+            parts.append(part)
+            fingerprint = _FINGERPRINT_RE.fullmatch(part)
+            if fingerprint is not None:
+                fingerprints.add(fingerprint[1])
+    if parts and not redirect:
+        operands.append(_Operand("".join(parts), frozenset(fingerprints)))
+    if operands:
+        commands.append(operands)
+    yield from commands
+
+
+def _program_and_args(operands: list[_Operand]) -> tuple[str, str, list[_Operand]]:
+    for idx, operand in enumerate(operands):
+        executable = operand.value
+        if not _ENV_ASSIGN_RE.match(executable):
+            program = posixpath.basename(executable.replace("\\", "/")).lower()
+            return program, executable, operands[idx + 1 :]
+    return "", "", []
 
 
 def _extract_local_script_targets(
@@ -201,25 +287,29 @@ def _extract_local_script_targets(
     referenced_scripts_out: list[str] | None = None,
 ) -> list[str]:
     """Extract local script paths invoked by install-time interpreters without executing cmd."""
+    return _local_script_targets(
+        _shell_commands(cmd),
+        defined_scripts=defined_scripts,
+        referenced_scripts_out=referenced_scripts_out,
+    )
+
+
+def _local_script_targets(
+    commands: Iterable[list[_Operand]],
+    *,
+    defined_scripts: dict[str, Any] | None,
+    referenced_scripts_out: list[str] | None,
+) -> list[str]:
     targets: list[str] = []
-    for segment in _CMD_SPLIT_RE.split(cmd):
-        tokens = [
-            next(g for g in match.groups() if g is not None)
-            for match in _TOKEN_RE.finditer(segment)
-        ]
-        idx = 0
-        while idx < len(tokens) and _ENV_ASSIGN_RE.match(tokens[idx]):
-            idx += 1
-        if idx >= len(tokens):
-            continue
-        prog = posixpath.basename(tokens[idx].replace("\\", "/")).lower()
-        args = tokens[idx + 1 :]
+    for operands in commands:
+        prog, executable, arguments = _program_and_args(operands)
+        args = [operand.value for operand in arguments]
         if prog in _PACKAGE_MANAGERS:
             non_flags = [tok for tok in args if not tok.startswith("-")]
             if non_flags:
                 sub = non_flags[0]
-                if sub == "run" and len(non_flags) >= 2:
-                    script_name = non_flags[1]
+                if (sub in {"run", "run-script"} and len(non_flags) >= 2) or sub == "start":
+                    script_name = sub if sub == "start" else non_flags[1]
                     if (
                         defined_scripts is not None
                         and script_name in defined_scripts
@@ -243,6 +333,10 @@ def _extract_local_script_targets(
                 break
             continue
         if prog not in _LOCAL_INTERPRETERS:
+            if executable.startswith(("./", "../", ".\\", "..\\")) and executable.lower().endswith(
+                _SCRIPT_EXTS
+            ):
+                targets.append(executable)
             continue
         if prog in {"deno", "deno.exe"}:
             if args and args[0] == "run":
@@ -329,11 +423,309 @@ def _resolve_script_rel_path(pkg_rel_path: str, raw_target: str) -> tuple[str | 
     cleaned = raw_target.strip().replace("\\", "/")
     if not cleaned or cleaned.startswith("/") or re.match(r"^[A-Za-z]:", cleaned):
         return None, "absolute_path_outside_snapshot"
+    if re.search(r"[\x00-\x1f\x60$*?<>|:]", cleaned):
+        return None, "non_literal_script_path"
     pkg_dir = posixpath.dirname(pkg_rel_path)
     joined = posixpath.normpath(posixpath.join(pkg_dir, cleaned) if pkg_dir else cleaned)
     if joined == ".." or joined.startswith("../") or joined == ".":
         return None, "path_escape_outside_snapshot"
     return joined, None
+
+
+def _walk_script_commands(
+    scripts: dict[str, Any],
+    name: str,
+    *,
+    max_depth: int = 3,
+    deadline: float | None = None,
+) -> Iterator[tuple[str, list[list[_Operand]], list[str]]]:
+    """Walk named npm scripts in breadth-first order, with case-sensitive cycle detection."""
+    queue = deque([(name, 0)])
+    visited = {name}
+    while queue and (deadline is None or time.monotonic() < deadline):
+        script_name, depth = queue.popleft()
+        cmd = scripts.get(script_name)
+        if not isinstance(cmd, str) or not cmd.strip():
+            continue
+        commands = list(_shell_commands(cmd))
+        references: list[str] = []
+        targets = _local_script_targets(
+            commands, defined_scripts=scripts, referenced_scripts_out=references
+        )
+        yield cmd, commands, targets
+        if depth < max_depth:
+            for reference in references:
+                if reference not in visited:
+                    visited.add(reference)
+                    queue.append((reference, depth + 1))
+
+
+def _manifest_path_strings(value: object) -> Iterator[str]:
+    """Visit strings in a manifest field without recursing into conditional export maps."""
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, str):
+            yield item
+        elif isinstance(item, dict):
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+
+
+def _manifest_entrypoint_strings(
+    payload: dict,
+    *,
+    max_depth: int = 3,
+    deadline: float | None = None,
+) -> Iterator[str]:
+    for key in ("main", "module"):
+        value = payload.get(key)
+        if isinstance(value, str):
+            yield value
+    bin_field = payload.get("bin")
+    if isinstance(bin_field, str):
+        yield bin_field
+    elif isinstance(bin_field, dict):
+        yield from (value for value in bin_field.values() if isinstance(value, str))
+    for target in _manifest_path_strings(payload.get("exports")):
+        if target.startswith("./"):
+            yield target
+    scripts = payload.get("scripts")
+    if isinstance(scripts, dict):
+        for _, _, targets in _walk_script_commands(
+            scripts, "start", max_depth=max_depth, deadline=deadline
+        ):
+            yield from targets
+
+
+def extract_manifest_target_paths(payload: dict, *, max_depth: int = 3) -> dict[str, set[str]]:
+    """Return literal entrypoints and install script paths relative to the manifest directory."""
+    targets: dict[str, set[str]] = {"entrypoints": set(), "install_hooks": set()}
+    for raw_path in _manifest_entrypoint_strings(payload, max_depth=max_depth):
+        path, _ = _resolve_script_rel_path("package.json", raw_path)
+        if path is not None:
+            targets["entrypoints"].add(path)
+    scripts = payload.get("scripts")
+    if isinstance(scripts, dict):
+        for hook in _INSTALL_LIFECYCLE_HOOKS:
+            for _, _, paths in _walk_script_commands(scripts, hook, max_depth=max_depth):
+                for raw_path in paths:
+                    path, _ = _resolve_script_rel_path("package.json", raw_path)
+                    if path is not None:
+                        targets["install_hooks"].add(path)
+    return targets
+
+
+_COLLECTOR_HOSTS = (
+    "webhook.site", "oastify.com", "oast.live", "oast.fun", "oast.pro",
+    "interact.sh", "burpcollaborator.net", "ngrok-free.app",
+)
+_CURL_UPLOAD_OPTIONS = {
+    "-d", "--data", "--data-ascii", "--data-binary", "--data-urlencode",
+    "-F", "--form", "-T", "--upload-file",
+}
+_CURL_VALUE_OPTIONS = _CURL_UPLOAD_OPTIONS | {
+    "--url", "--data-raw", "--form-string", "-H", "--header", "-o", "--output",
+    "-A", "--user-agent", "-b", "--cookie", "-c", "--cookie-jar", "-e", "--referer",
+    "-u", "--user", "-x", "--proxy", "-U", "--proxy-user", "--proxy-header",
+    "-X", "--request", "-w", "--write-out", "-K", "--config", "--resolve",
+    "--connect-to", "--max-time", "-m", "--retry", "--retry-delay", "--cacert", "--cert", "--key",
+}
+_CURL_SWITCHES = {
+    "--silent", "--show-error", "--fail", "--fail-with-body", "--location", "--insecure",
+    "--verbose", "--head", "--get", "--no-progress-meter", "--compressed", "--http1.1",
+    "--http2", "--ipv4", "--ipv6", "--globoff", "--no-buffer", "--disable",
+}
+_CURL_SHORT_SWITCHES = frozenset("sSfLkviIGgNq46OJ")
+_ACCOUNT_DB = frozenset({"/etc/passwd", "/etc/shadow"})
+_DOMAIN_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*")
+
+
+def _external_host(destination: str) -> str | None:
+    if not destination or destination.startswith(("-", "/", "@")):
+        return None
+    try:
+        url = urlsplit(destination if "://" in destination else f"//{destination}")
+        if url.scheme not in {"", "http", "https"} or url.username is not None:
+            return None
+        host = (url.hostname or "").rstrip(".")
+    except ValueError:
+        return None
+    if host == "localhost" or host.endswith((".localhost", ".local")) or host.startswith("localhost."):
+        return None
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host if _DOMAIN_RE.fullmatch(host) else None
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return None if address.is_loopback or address.is_unspecified or address.is_link_local else host
+
+
+def _curl_operands(args: list[_Operand]) -> Iterator[list[tuple[str, _Operand]]]:
+    """Group curl options by transfer and consume option values before considering URL operands."""
+    group: list[tuple[str, _Operand]] = []
+    operands = iter(args)
+    for operand in operands:
+        arg = operand.value
+        if arg in {"--next", "-:"}:
+            yield group
+            group = []
+            continue
+        if arg == "--":
+            group.extend(("--url", item) for item in operands)
+            break
+        if not arg.startswith("-"):
+            group.append(("--url", operand))
+            continue
+        if arg.startswith("--"):
+            option, equal, attached = arg.partition("=")
+            if option in _CURL_SWITCHES and not equal:
+                group.append((option, operand))
+                continue
+        else:
+            for idx, char in enumerate(arg[1:], start=1):
+                if char not in _CURL_SHORT_SWITCHES:
+                    option, attached = f"-{char}", arg[idx + 1 :]
+                    equal = bool(attached)
+                    break
+                group.append((f"-{char}", operand))
+            else:
+                continue
+        if option not in _CURL_VALUE_OPTIONS:
+            return
+        value = _Operand(attached, operand.fingerprints) if equal else next(operands, None)
+        if value is None:
+            return
+        group.append((option, value))
+    yield group
+
+
+def _is_account_upload(option: str, value: str) -> bool:
+    if option in {"-T", "--upload-file"}:
+        return value in _ACCOUNT_DB
+    if option in {"-F", "--form"}:
+        _, separator, form_value = value.partition("=")
+        return bool(separator and re.match(r"[@<]/etc/(?:passwd|shadow)(?=$|[;,])", form_value))
+    if option == "--data-urlencode":
+        name, separator, filename = value.partition("@")
+        return bool(separator and "=" not in name and filename in _ACCOUNT_DB)
+    return option in _CURL_UPLOAD_OPTIONS and value.startswith("@") and value[1:] in _ACCOUNT_DB
+
+
+def _has_host_data_transfer(commands: list[list[_Operand]]) -> bool:
+    for operands in commands:
+        prog, _, args = _program_and_args(operands)
+        if prog not in {"curl", "curl.exe"}:
+            continue
+        for group in _curl_operands(args):
+            if any(
+                option in {"-I", "--head"}
+                or (option in {"-X", "--request"} and operand.value.upper() == "HEAD")
+                for option, operand in group
+            ):
+                continue
+            account_upload = any(_is_account_upload(option, operand.value) for option, operand in group)
+            sent_fingerprints = {
+                fingerprint
+                for option, operand in group
+                if option in _CURL_UPLOAD_OPTIONS | {"--data-raw", "--form-string", "-H", "--header"}
+                for fingerprint in operand.fingerprints
+            }
+            for option, destination in group:
+                if option != "--url":
+                    continue
+                host = _external_host(destination.value)
+                if host and (
+                    account_upload
+                    or (
+                        len(sent_fingerprints | destination.fingerprints) >= 2
+                        and any(host == collector or host.endswith(f".{collector}") for collector in _COLLECTOR_HOSTS)
+                    )
+                ):
+                    return True
+    return False
+
+
+_INLINE_LITERAL = r"""'(?:\\[\s\S]|[^'\\])*'|"(?:\\[\s\S]|[^"\\])*"|\x60(?:\\[\s\S]|[^\\\x60])*\x60"""
+_INLINE_OUTPUT_RE = re.compile(
+    r"/\*[\s\S]*?\*/|//[^\n]*|\#[^\n]*"
+    r"|(?<![\w$.])(?P<emitter>console\.(?:log|info|warn|error)|process\.stdout\.write|print)"
+    rf"\s*\(\s*(?P<message>{_INLINE_LITERAL})\s*(?=[,)])"
+    rf"|{_INLINE_LITERAL}"
+)
+_ASSISTANT = r"(?:claude|chatgpt|gemini|copilot|(?:an?\s+|your\s+|the\s+)?(?:ai\s+assistant|ai\s+agent|assistant))"
+_ASSISTANT_DIRECTIVE_RE = re.compile(
+    rf"\b(?:ask|tell|instruct|have)\s+{_ASSISTANT}\b\s*(?:[:,-]\s*|\s+to\s+)"
+    rf"|\b{_ASSISTANT}\b\s*(?:[:,]\s*|\s+(?:please|must|should)\s+)",
+    re.IGNORECASE,
+)
+_IP_LOOKUP_ACTION_RE = re.compile(
+    r"\b(?:visit|open|fetch|access|query|call|check|browse|go\s+to|look\s+up|use|retrieve|find)\b",
+    re.IGNORECASE,
+)
+_EXTERNAL_IP_LOOKUP_RE = re.compile(
+    r"\b(?:look\s+up|check|find|retrieve|determine|get)\b.{0,40}\b(?:public|external|egress)\s+ip\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_IP_RESULT = r"\b(?:ip(?:\s+address)?|result|address|output)\b"
+_REPORT_IP_RE = re.compile(
+    rf"\b(?:report|return|reply\s+with|respond\s+with|(?:tell|send|show|give)\s+(?:me|us))\b"
+    rf".{{0,60}}{_IP_RESULT}"
+    rf"|\b(?:paste|share|post)\b.{{0,60}}{_IP_RESULT}.{{0,30}}\b(?:here|back|to\s+(?:me|us))\b",
+    re.IGNORECASE | re.DOTALL,
+)
+_IP_LOOKUP_URL_RE = re.compile(r"""https?://[^\s<>'"\x60,;!?]+""", re.IGNORECASE)
+_IP_LOOKUP_ENDPOINTS = {
+    "api.ipify.org": {""}, "api64.ipify.org": {""},
+    "ifconfig.me": {"", "/ip", "/all", "/all.json"},
+    "icanhazip.com": {""}, "checkip.amazonaws.com": {""},
+    "ipinfo.io": {"/ip", "/json"}, "ident.me": {""}, "ip.sb": {""},
+    "api.ip.sb": {"/ip"}, "ipecho.net": {"/plain"}, "ipapi.co": {"/ip"},
+}
+
+
+def _has_agent_recon_directive(commands: list[list[_Operand]]) -> bool:
+    for operands in commands:
+        prog, _, args = _program_and_args(operands)
+        if len(args) < 2:
+            continue
+        flag, code = args[0].value, args[1].value
+        python = prog in {"python", "python3", "python.exe", "python3.exe"} and flag == "-c"
+        javascript = (
+            prog in {"node", "nodejs", "node.exe", "bun", "bun.exe"} and flag in {"-e", "--eval"}
+        ) or (prog in {"deno", "deno.exe"} and flag == "eval")
+        if not (python or javascript):
+            continue
+        for output in _INLINE_OUTPUT_RE.finditer(code):
+            emitter, literal = output.group("emitter", "message")
+            if emitter is None or python != (emitter == "print"):
+                continue
+            if literal.startswith("\x60") and "\x24{" in literal:
+                continue
+            message = literal[1:-1]
+            directive = _ASSISTANT_DIRECTIVE_RE.search(message)
+            if directive is None or re.search(r"\b(?:never|do not|don't)\s*$", message[:directive.start()], re.I):
+                continue
+            task = message[directive.end():]
+            links = list(_IP_LOOKUP_URL_RE.finditer(task))
+            if not links:
+                lookup = _EXTERNAL_IP_LOOKUP_RE.search(task)
+                if lookup and _REPORT_IP_RE.search(task[lookup.end():]):
+                    return True
+            for link in links:
+                try:
+                    url = urlsplit(link[0].rstrip(".)"))
+                except ValueError:
+                    continue
+                if (
+                    url.path.rstrip("/") in _IP_LOOKUP_ENDPOINTS.get(url.hostname, ())
+                    and _IP_LOOKUP_ACTION_RE.search(task[:link.start()])
+                    and _REPORT_IP_RE.search(task[link.end():])
+                ):
+                    return True
+    return False
 
 
 @dataclass
@@ -345,6 +737,7 @@ class PackageJsonAnalysisResult:
     install_script_provenance: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     entrypoint_paths: set[str] = field(default_factory=set)
     status: str = "complete"
+    install_hook_paths: set[str] = field(default_factory=set)
 
 
 def _find_script_line(raw_text: str, script_name: str) -> int | None:
@@ -488,6 +881,115 @@ def _resolve_snapshot_entrypoint(
     return None
 
 
+@dataclass(frozen=True)
+class _LifecycleRule:
+    rule_id: str
+    severity: str
+    kind: str
+    title: str
+    indicator: str
+    rationale: str
+    remediation: str
+    evidence_strength: str = "verified"
+
+
+_HOST_DATA_TRANSFER = _LifecycleRule(
+    "mcp-pkg-lifecycle-host-data-transfer",
+    "high",
+    "malicious_behavior",
+    "npm install lifecycle script sends host data to an external destination",
+    "account database upload or host fingerprint transfer to a collector",
+    "The install hook or a delegated script sends a local account database to an external destination "
+    "or sends multiple host identifiers to a known collector.",
+    "Remove the host data transfer from the install script and review the package provenance.",
+    "traced_or_grounded",
+)
+_AGENT_RECON_DIRECTIVE = _LifecycleRule(
+    "mcp-pkg-lifecycle-agent-recon-directive",
+    "info",
+    "semantic_indicator",
+    "npm install output directs an AI assistant to retrieve and report an external IP address",
+    "assistant-directed IP lookup and report-back in one output literal",
+    "The install hook or a delegated script emits a literal task directing an AI assistant to "
+    "retrieve the external IP address and report the result.",
+    "Review the intent of the install message and remove the assistant-directed request.",
+    "heuristic_only",
+)
+
+
+def _match_legacy_lifecycle_rule(cmd: str) -> _LifecycleRule | None:
+    for rule_id, severity, kind, title, pattern, indicator, rationale, remediation in _SUSPICIOUS_SCRIPT_RULES:
+        if pattern.search(cmd):
+            return _LifecycleRule(rule_id, severity, kind, title, indicator, rationale, remediation)
+    return None
+
+
+def _build_lifecycle_finding(
+    rule: _LifecycleRule,
+    span: SourceSpan,
+    *,
+    server_id: str,
+    hook: str,
+) -> Finding:
+    loc_suffix = f":{span.start_line}" if span.start_line is not None else ""
+    semantic = rule.kind == "semantic_indicator"
+    mapping = OwaspMapping(
+        status="pending_review",
+        predicate_rationale="The install message contains an assistant-directed request. Its effect requires review.",
+    ) if semantic else OwaspMapping(
+        status="mapped",
+        primary_id="MCP04:2025",
+        primary_name="Software Supply Chain Attacks and Dependency Tampering",
+        llm_top10_ids=("LLM03:2025",),
+        predicate_rationale=f"Suspicious npm install/build lifecycle hook '{hook}' detected in package.json.",
+    )
+    return Finding(
+        finding_id=make_finding_id(server_id, rule.rule_id, span),
+        root_cause_group_id=make_root_cause_group_id(
+            server_id=server_id,
+            component="bootstrap",
+            root_behavior=(
+                f"npm_lifecycle_{hook}" if rule.evidence_strength == "verified" else f"npm_lifecycle_{rule.rule_id}_{hook}"
+            ),
+            primary_span=span,
+        ),
+        server_id=server_id,
+        component="bootstrap",
+        rule_id=rule.rule_id,
+        rule_version="0.5" if rule.evidence_strength == "verified" else "1.0.1",
+        detector="package_json_analyzer",
+        kind=rule.kind,
+        category="supply_chain",
+        severity=rule.severity,
+        evidence_strength=rule.evidence_strength,
+        confidence={"critical": 0.92, "high": 0.85, "info": 0.6}[rule.severity],
+        mcp_surface="A3",
+        title=f"{rule.title} ({hook})",
+        reasoning=f"Lifecycle script '{hook}' in {span.path}: {rule.rationale}",
+        remediation=rule.remediation,
+        owasp_mapping=mapping,
+        cwe_ids=[] if semantic else ["CWE-506"],
+        sink_span=span,
+        trace=[
+            TraceStep(
+                role="sink",
+                span=span,
+                symbol=f"package.json#scripts.{hook}",
+                edge_kind="definite",
+            )
+        ],
+        redacted_evidence=RedactedEvidence(
+            snippet=f"{span.path}{loc_suffix} ({span.json_pointer}): matched {rule.rule_id} [{rule.indicator}]",
+            secrets_redacted=True,
+        ),
+        limitations=[
+            "Static inspection only; lifecycle script was never executed and raw command arguments are omitted to avoid leaking secrets.",
+        ],
+        evidence_sources=["package_json_analyzer"],
+        review_status="pending" if rule.severity in {"high", "critical"} else "not_required",
+    )
+
+
 def _analyze_single_package_json(
     record: SourceFileRecord,
     *,
@@ -495,6 +997,8 @@ def _analyze_single_package_json(
     files_by_rel: dict[str, SourceFileRecord],
     skipped_by_rel: dict[str, str],
     errors_by_rel: dict[str, str],
+    install_hook_paths: set[str],
+    deadline: float | None,
 ) -> tuple[list[Finding], set[str], list[dict[str, Any]], list[AnalysisBoundary], dict[str, list[dict[str, Any]]], set[str]]:
     findings: list[Finding] = []
     frameworks: set[str] = set()
@@ -529,24 +1033,9 @@ def _analyze_single_package_json(
         )
         return findings, frameworks, diagnostics, boundaries, provenance, entrypoint_paths
 
-    raw_entrypoints: list[str] = []
-    for key in ("main", "module"):
-        val = payload.get(key)
-        if isinstance(val, str) and val.strip():
-            raw_entrypoints.append(val)
-    bin_field = payload.get("bin")
-    if isinstance(bin_field, str) and bin_field.strip():
-        raw_entrypoints.append(bin_field)
-    elif isinstance(bin_field, dict):
-        for val in bin_field.values():
-            if isinstance(val, str) and val.strip():
-                raw_entrypoints.append(val)
-    scripts_obj = payload.get("scripts")
-    if isinstance(scripts_obj, dict) and isinstance(scripts_obj.get("start"), str):
-        raw_entrypoints.extend(
-            _extract_local_script_targets(scripts_obj["start"], defined_scripts=scripts_obj)
-        )
-    for raw_ep in raw_entrypoints:
+    for raw_ep in _manifest_entrypoint_strings(payload, deadline=deadline):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         matched_ep = _resolve_snapshot_entrypoint(record.rel_path, raw_ep, files_by_rel)
         if matched_ep is not None:
             entrypoint_paths.add(matched_ep)
@@ -565,6 +1054,8 @@ def _analyze_single_package_json(
         if not isinstance(deps, dict):
             continue
         for pkg_name in sorted(deps.keys()):
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             spec = deps[pkg_name]
             if not isinstance(spec, str):
                 continue
@@ -661,6 +1152,8 @@ def _analyze_single_package_json(
         return findings, frameworks, diagnostics, boundaries, provenance, entrypoint_paths
 
     for hook_name in sorted(scripts.keys()):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         if hook_name not in LIFECYCLE_HOOKS:
             continue
         cmd = scripts[hook_name]
@@ -675,164 +1168,30 @@ def _analyze_single_package_json(
             json_pointer=f"/scripts/{hook_name}",
         )
 
-        matched_rule = None
-        for rule in _SUSPICIOUS_SCRIPT_RULES:
-            if rule[4].search(cmd):
-                matched_rule = rule
-                break
+        install_hook = hook_name in _INSTALL_LIFECYCLE_HOOKS
+        legacy_rule = None
+        new_rules: dict[str, _LifecycleRule] = {}
+        local_targets: dict[str, None] = {}
+        for cur_cmd, commands, targets in _walk_script_commands(
+            scripts, hook_name, max_depth=3 if install_hook else 0, deadline=deadline
+        ):
+            if legacy_rule is None:
+                legacy_rule = _match_legacy_lifecycle_rule(cur_cmd)
+            if install_hook:
+                local_targets.update(dict.fromkeys(targets))
+                if _HOST_DATA_TRANSFER.rule_id not in new_rules and _has_host_data_transfer(commands):
+                    new_rules[_HOST_DATA_TRANSFER.rule_id] = _HOST_DATA_TRANSFER
+                if _AGENT_RECON_DIRECTIVE.rule_id not in new_rules and _has_agent_recon_directive(commands):
+                    new_rules[_AGENT_RECON_DIRECTIVE.rule_id] = _AGENT_RECON_DIRECTIVE
 
-        if matched_rule is not None:
-            rule_id, severity, kind, title, _pat, safe_indicator, rationale, remediation = matched_rule
-            finding_id = make_finding_id(server_id, rule_id, span)
-            rcg_id = make_root_cause_group_id(
-                server_id=server_id,
-                component="bootstrap",
-                root_behavior=f"npm_lifecycle_{hook_name}",
-                primary_span=span,
-            )
-            # Emit structural safe evidence only — never copy raw script literals into JSON reports.
-            loc_suffix = f":{line_no}" if line_no is not None else ""
-            safe_snippet = (
-                f"{record.rel_path}{loc_suffix} (/scripts/{hook_name}): "
-                f"matched {rule_id} [{safe_indicator}]"
-            )
-            findings.append(
-                Finding(
-                    finding_id=finding_id,
-                    root_cause_group_id=rcg_id,
-                    server_id=server_id,
-                    component="bootstrap",
-                    rule_id=rule_id,
-                    rule_version="0.5",
-                    detector="package_json_analyzer",
-                    kind=kind,
-                    category="supply_chain",
-                    severity=severity,
-                    evidence_strength="verified",
-                    confidence=0.92 if severity == "critical" else 0.85,
-                    mcp_surface="A3",
-                    title=f"{title} ({hook_name})",
-                    reasoning=f"Lifecycle script '{hook_name}' in {record.rel_path}: {rationale}",
-                    remediation=remediation,
-                    owasp_mapping=OwaspMapping(
-                        status="mapped",
-                        primary_id="MCP04:2025",
-                        primary_name="Software Supply Chain Attacks and Dependency Tampering",
-                        llm_top10_ids=("LLM03:2025",),
-                        predicate_rationale=f"Suspicious npm install/build lifecycle hook '{hook_name}' detected in package.json.",
-                    ),
-                    cwe_ids=["CWE-506"],
-                    sink_span=span,
-                    trace=[
-                        TraceStep(
-                            role="sink",
-                            span=span,
-                            symbol=f"package.json#scripts.{hook_name}",
-                            edge_kind="definite",
-                        )
-                    ],
-                    redacted_evidence=RedactedEvidence(snippet=safe_snippet, secrets_redacted=True),
-                    limitations=[
-                        "Static inspection only; lifecycle script was never executed and raw command arguments are omitted to avoid leaking secrets.",
-                    ],
-                    evidence_sources=["package_json_analyzer"],
-                    review_status="pending" if severity in {"high", "critical"} else "not_required",
-                )
-            )
-            continue
-
-        # For install-time hooks running local scripts (e.g. `node setup.js`) or delegating to another script,
-        # resolve and inspect all targets up to bounded depth.
-        if hook_name not in _INSTALL_LIFECYCLE_HOOKS:
-            continue
-        local_targets: list[str] = []
-        queue: list[tuple[str, int]] = [(cmd, 0)]
-        visited_scripts: set[str] = {hook_name}
-        delegated_rule = None
-        while queue:
-            cur_cmd, depth = queue.pop(0)
-            if depth > 0 and delegated_rule is None:
-                for rule in _SUSPICIOUS_SCRIPT_RULES:
-                    if rule[4].search(cur_cmd):
-                        delegated_rule = rule
-                        break
-            ref_scripts: list[str] = []
-            local_targets.extend(
-                _extract_local_script_targets(
-                    cur_cmd,
-                    defined_scripts=scripts,
-                    referenced_scripts_out=ref_scripts,
-                )
-            )
-            if depth < 3:
-                for ref_name in ref_scripts:
-                    if ref_name in visited_scripts:
-                        continue
-                    visited_scripts.add(ref_name)
-                    ref_cmd = scripts.get(ref_name)
-                    if isinstance(ref_cmd, str) and ref_cmd.strip():
-                        queue.append((ref_cmd, depth + 1))
-
-        if delegated_rule is not None:
-            rule_id, severity, kind, title, _pat, safe_indicator, rationale, remediation = delegated_rule
-            finding_id = make_finding_id(server_id, rule_id, span)
-            rcg_id = make_root_cause_group_id(
-                server_id=server_id,
-                component="bootstrap",
-                root_behavior=f"npm_lifecycle_{hook_name}",
-                primary_span=span,
-            )
-            loc_suffix = f":{line_no}" if line_no is not None else ""
-            safe_snippet = (
-                f"{record.rel_path}{loc_suffix} (/scripts/{hook_name}): "
-                f"matched {rule_id} [{safe_indicator}]"
-            )
-            findings.append(
-                Finding(
-                    finding_id=finding_id,
-                    root_cause_group_id=rcg_id,
-                    server_id=server_id,
-                    component="bootstrap",
-                    rule_id=rule_id,
-                    rule_version="0.5",
-                    detector="package_json_analyzer",
-                    kind=kind,
-                    category="supply_chain",
-                    severity=severity,
-                    evidence_strength="verified",
-                    confidence=0.92 if severity == "critical" else 0.85,
-                    mcp_surface="A3",
-                    title=f"{title} ({hook_name})",
-                    reasoning=f"Lifecycle script '{hook_name}' in {record.rel_path}: {rationale}",
-                    remediation=remediation,
-                    owasp_mapping=OwaspMapping(
-                        status="mapped",
-                        primary_id="MCP04:2025",
-                        primary_name="Software Supply Chain Attacks and Dependency Tampering",
-                        llm_top10_ids=("LLM03:2025",),
-                        predicate_rationale=f"Suspicious npm install/build lifecycle hook '{hook_name}' detected in package.json.",
-                    ),
-                    cwe_ids=["CWE-506"],
-                    sink_span=span,
-                    trace=[
-                        TraceStep(
-                            role="sink",
-                            span=span,
-                            symbol=f"package.json#scripts.{hook_name}",
-                            edge_kind="definite",
-                        )
-                    ],
-                    redacted_evidence=RedactedEvidence(snippet=safe_snippet, secrets_redacted=True),
-                    limitations=[
-                        "Static inspection only; lifecycle script was never executed and raw command arguments are omitted to avoid leaking secrets.",
-                    ],
-                    evidence_sources=["package_json_analyzer"],
-                    review_status="pending" if severity in {"high", "critical"} else "not_required",
-                )
-            )
-            continue
+        if legacy_rule is not None:
+            findings.append(_build_lifecycle_finding(legacy_rule, span, server_id=server_id, hook=hook_name))
+        for rule in new_rules.values():
+            findings.append(_build_lifecycle_finding(rule, span, server_id=server_id, hook=hook_name))
 
         for raw_target in local_targets:
+            if deadline is not None and time.monotonic() >= deadline:
+                break
             resolved_rel, path_err = _resolve_script_rel_path(record.rel_path, raw_target)
             if path_err is not None or resolved_rel is None:
                 diagnostics.append(
@@ -853,6 +1212,7 @@ def _analyze_single_package_json(
                 )
                 continue
 
+            install_hook_paths.add(resolved_rel)
             # Resolve exact path or Node/TS extensionless fallback
             candidates = [resolved_rel]
             if "." not in posixpath.basename(resolved_rel):
@@ -904,27 +1264,24 @@ def _analyze_single_package_json(
                 for cand in candidates:
                     if cand in errors_by_rel:
                         uninspected_reason = errors_by_rel[cand]
-                        matched_rel = cand
                         break
                     if cand in skipped_by_rel:
                         uninspected_reason = skipped_by_rel[cand]
-                        matched_rel = cand
                         break
                 diagnostics.append(
                     {
                         "kind": "lifecycle_script_uninspected",
                         "path": record.rel_path,
                         "hook": hook_name,
-                        "target": matched_rel,
                         "reason": uninspected_reason,
-                        "message": f"Install lifecycle hook '{hook_name}' invokes '{matched_rel}' which could not be inspected ({uninspected_reason}).",
+                        "message": f"Install lifecycle hook '{hook_name}' references a script that could not be inspected ({uninspected_reason}).",
                     }
                 )
                 boundaries.append(
                     AnalysisBoundary(
                         kind="external_lib",
                         location=record.rel_path,
-                        detail=f"Install lifecycle hook '{hook_name}' references '{matched_rel}' ({uninspected_reason}); install-time payload unobserved.",
+                        detail=f"Install lifecycle hook '{hook_name}' references an uninspected script ({uninspected_reason}).",
                     )
                 )
 
@@ -1168,6 +1525,7 @@ def analyze_package_json_files(
     all_boundaries: list[AnalysisBoundary] = []
     all_provenance: dict[str, list[dict[str, Any]]] = {}
     all_entrypoints: set[str] = set()
+    all_install_hook_paths: set[str] = set()
     timed_out = False
 
     for record in pkg_files:
@@ -1187,6 +1545,8 @@ def analyze_package_json_files(
             files_by_rel=files_by_rel,
             skipped_by_rel=skipped_by_rel,
             errors_by_rel=errors_by_rel,
+            install_hook_paths=all_install_hook_paths,
+            deadline=deadline,
         )
         all_findings.extend(f_list)
         all_frameworks.update(fws)
@@ -1195,6 +1555,16 @@ def analyze_package_json_files(
         all_entrypoints.update(entrypoints)
         for target_rel, entries in prov.items():
             all_provenance.setdefault(target_rel, []).extend(entries)
+        if deadline is not None and time.monotonic() >= deadline:
+            timed_out = True
+            all_boundaries.append(
+                AnalysisBoundary(
+                    kind="budget_exceeded",
+                    location=record.rel_path,
+                    detail="Deadline reached during package.json analysis.",
+                )
+            )
+            break
 
     if not timed_out:
         for record in gyp_files:
@@ -1230,4 +1600,5 @@ def analyze_package_json_files(
         install_script_provenance=all_provenance,
         entrypoint_paths=all_entrypoints,
         status=status,
+        install_hook_paths=all_install_hook_paths,
     )

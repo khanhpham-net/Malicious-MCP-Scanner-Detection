@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 import unittest
 from pathlib import Path
@@ -10,6 +11,68 @@ from mcp_scanner.source_inventory import collect_source_inventory
 
 
 class SourceInventoryTests(unittest.TestCase):
+    def test_only_exact_manifest_targets_admit_minified_build_sources(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for dirname in ("src", "build", "out", "dist", "nested"):
+                (root / dirname).mkdir()
+            (root / "src" / "index.ts").write_text("export const ok = true;\n", encoding="utf-8")
+            paths = ("build/setup.cjs", "out/export.mjs", "dist/start.js", "nested/entry.ts")
+            for name in (*paths, "dist/bundle.js", "entry.ts"):
+                (root / name).write_bytes(b"x;" * 800)
+            (root / "package.json").write_text(json.dumps({
+                "exports": {".": "./out/export.mjs", "./*": "./dist/*.js"},
+                "scripts": {"start": "node ./dist/start.js", "install": "npm run setup",
+                            "setup": "node ./build/setup.cjs"},
+            }), encoding="utf-8")
+            (root / "nested" / "package.json").write_text('{"main":"./entry.ts"}', encoding="utf-8")
+
+            inventory = collect_source_inventory(root)
+            standalone = collect_source_inventory(root / "dist" / "start.js")
+
+        self.assertEqual({f.rel_path for f in inventory.js_ts_files()}, {*paths, "src/index.ts"})
+        self.assertEqual({(s.path, s.reason) for s in inventory.skipped_files}, {
+            ("dist/bundle.js", "minified_file"), ("entry.ts", "minified_file"),
+        })
+        self.assertEqual(standalone.files, [])
+        self.assertEqual([(s.path, s.reason) for s in standalone.skipped_files], [("start.js", "minified_file")])
+
+    def test_manifest_minified_sources_respect_count_byte_and_inventory_budgets(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            names = [f"declared-{idx:02d}.js" for idx in range(18)]
+            (root / "package.json").write_text(json.dumps({"bin": dict(zip(names, names))}), encoding="utf-8")
+            for name in names:
+                (root / name).write_bytes(b"x;" * 800)
+
+            by_count = collect_source_inventory(root)
+            by_max_files = collect_source_inventory(root, max_files=2)
+            for name in names[:5]:
+                (root / name).write_bytes(b"x;" * 32_768)
+            (root / names[0]).write_bytes(b"x;" * 32_768 + b"x")
+            by_bytes = collect_source_inventory(root)
+            by_max_file_bytes = collect_source_inventory(root, max_file_bytes=2_000)
+
+        self.assertEqual([f.rel_path for f in by_count.js_ts_files()], names[:16])
+        self.assertEqual([(s.path, s.reason) for s in by_count.skipped_files],
+                         [(name, "minified_file") for name in names[16:]])
+        self.assertEqual([f.rel_path for f in by_max_files.js_ts_files()], names[:1])
+        self.assertEqual(len(by_max_files.skipped_budget), 17)
+        self.assertEqual([f.rel_path for f in by_bytes.js_ts_files()], names[1:5])
+        self.assertEqual(sum(f.size_bytes for f in by_bytes.js_ts_files()), 262_144)
+        self.assertEqual({s.path: s.reason for s in by_bytes.skipped_files}[names[0]], "minified_file")
+        self.assertEqual({s.path: s.reason for s in by_max_file_bytes.skipped_files}[names[1]], "file_too_large")
+
+    def test_skill_markdown_is_case_insensitive_and_prioritized(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "skills").mkdir()
+            (root / "skills" / "SkIlL.MD").write_text("# A skill", encoding="utf-8")
+            (root / "helper.py").write_text("x = 1\n", encoding="utf-8")
+            inventory = collect_source_inventory(root, max_files=1)
+        self.assertEqual([f.rel_path for f in inventory.files], ["skills/SkIlL.MD"])
+        self.assertEqual(inventory.skill_md_files(), inventory.files)
+
     def test_ignores_noisy_dirs_binaries_oversized_and_minified(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

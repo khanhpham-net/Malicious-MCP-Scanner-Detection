@@ -18,11 +18,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .models import ReadErrorRecord, SkippedFile, stable_sha256_id
+from .package_json_analyzer import _manifest_path_strings, extract_manifest_target_paths
 
 DEFAULT_MAX_FILE_BYTES = 1_048_576  # 1 MiB
 DEFAULT_MAX_FILES = 500
 DEFAULT_MINIFIED_AVG_LINE_LEN = 300
 DEFAULT_MINIFIED_MIN_BYTES = 1000
+_MAX_MANIFEST_MINIFIED_FILE_BYTES = 65_536
+_MAX_MANIFEST_MINIFIED_FILES = 16
+_MAX_MANIFEST_MINIFIED_TOTAL_BYTES = 262_144
 
 IGNORED_DIRS: frozenset[str] = frozenset(
     {
@@ -156,41 +160,24 @@ _BUILD_OUTPUT_DIRS: frozenset[str] = frozenset({"dist", "build", "out"})
 _AV_OR_PERM_WINERRORS = frozenset({5, 32, 225, 226})
 
 
-def _extract_manifest_path_strings(value: object) -> list[str]:
-    """Collect relative entrypoint path strings from package.json main/bin/exports fields."""
-    found: list[str] = []
-    if isinstance(value, str):
-        found.append(value)
-    elif isinstance(value, dict):
-        for sub in value.values():
-            found.extend(_extract_manifest_path_strings(sub))
-    elif isinstance(value, list):
-        for item in value:
-            found.extend(_extract_manifest_path_strings(item))
-    return found
-
-
 def _included_npm_build_dirs(
     current_dir: Path,
     entries: list[os.DirEntry[str]],
     *,
+    root_resolved: Path,
     max_file_bytes: int,
-) -> set[str]:
-    """Allow dist/build/out when package.json is present without a src/ tree and references them."""
-    present_build_dirs = {
-        e.name for e in entries if e.name in _BUILD_OUTPUT_DIRS
-    }
-    if not present_build_dirs:
-        return set()
+) -> tuple[set[str], set[str]]:
+    """Return included build directories and literal snapshot-relative manifest targets."""
+    present_build_dirs = {e.name for e in entries if e.name in _BUILD_OUTPUT_DIRS}
 
-    has_pkg_json = False
+    pkg_path: Path | None = None
     has_src_dir = False
     has_direct_code = False
     for entry in entries:
         low = entry.name.lower()
         try:
             if low == "package.json" and entry.is_file(follow_symlinks=False):
-                has_pkg_json = True
+                pkg_path = Path(entry.path)
             elif low == "src" and entry.is_dir(follow_symlinks=False):
                 has_src_dir = True
             elif entry.is_file(follow_symlinks=False) and Path(entry.name).suffix.lower() in {
@@ -200,39 +187,37 @@ def _included_npm_build_dirs(
         except OSError:
             continue
 
-    # Require a sibling package.json to consider build output directories
-    if not has_pkg_json:
-        return set()
+    if (
+        pkg_path is None
+        or _is_link_or_junction(pkg_path)
+        or not _is_inside_root(pkg_path, root_resolved)
+    ):
+        return set(), set()
 
-    pkg_path = current_dir / "package.json"
-    if _is_link_or_junction(pkg_path):
-        return set()
-
-    referenced: set[str] = set()
+    targets: set[str] = set()
+    browser_paths: list[str] = []
     try:
         if pkg_path.stat().st_size <= max_file_bytes:
-            payload = json.loads(pkg_path.read_text(encoding="utf-8"))
+            with pkg_path.open("rb") as stream:
+                raw = stream.read(max_file_bytes + 1)
+            payload = json.loads(raw.decode("utf-8")) if len(raw) <= max_file_bytes else None
             if isinstance(payload, dict):
-                for field_name in ("main", "module", "browser", "bin", "exports"):
-                    for raw_target in _extract_manifest_path_strings(payload.get(field_name)):
-                        norm = raw_target.strip().replace("\\", "/")
-                        while norm.startswith("./"):
-                            norm = norm[2:]
-                        first_seg = norm.split("/", 1)[0]
-                        if first_seg in present_build_dirs:
-                            referenced.add(first_seg)
-    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+                manifest_paths = extract_manifest_target_paths(payload)
+                targets = manifest_paths["entrypoints"] | manifest_paths["install_hooks"]
+                # Preserve browser-based build-directory inclusion for existing npm snapshots.
+                browser_paths = [
+                    path.strip().replace("\\", "/").removeprefix("./")
+                    for path in _manifest_path_strings(payload.get("browser"))
+                ]
+    except (OSError, ValueError, RecursionError):
         pass
 
-    # Manifest-declared runtime entrypoints (e.g. main/bin/exports -> dist/...) are always inspected,
-    # even when src/ is also present, because Node loads the declared runtime artifact.
-    if referenced:
-        return referenced
-    # Fallback heuristic when manifest has no explicit build-dir entrypoint: only scan dist/build/out
-    # if there is neither a src/ tree nor direct root JS/TS source files.
-    if not has_src_dir and not has_direct_code:
-        return present_build_dirs
-    return set()
+    referenced = {target.partition("/")[0] for target in targets.union(browser_paths)} & present_build_dirs
+    if not referenced and not has_src_dir and not has_direct_code:
+        referenced = present_build_dirs
+    return referenced, {
+        (current_dir / target).relative_to(root_resolved).as_posix() for target in targets
+    }
 
 
 @dataclass(frozen=True)
@@ -290,6 +275,9 @@ class SourceInventory:
             for record in self.files
             if Path(record.rel_path).name.lower() == "binding.gyp"
         ]
+
+    def skill_md_files(self) -> list[SourceFileRecord]:
+        return [record for record in self.files if is_skill_md_path(record.rel_path)]
 
     def mcp_config_files(self) -> list[SourceFileRecord]:
         return [
@@ -409,12 +397,16 @@ def is_mcp_config_path(rel_path: str) -> bool:
     return is_mcp_config_filename(Path(norm).name) or is_claude_settings_path(norm)
 
 
+def is_skill_md_path(rel_path: str) -> bool:
+    return Path(rel_path.replace("\\", "/")).name.lower() == "skill.md"
+
+
 def _priority_key(rel_path: str, language: str) -> tuple[int, int, str]:
     """Deterministic reachability-oriented ordering before applying max_files budget."""
     parts = rel_path.split("/")
     name = parts[-1].lower()
     depth = len(parts)
-    if name in ENTRYPOINT_NAMES or is_mcp_config_path(rel_path):
+    if name in ENTRYPOINT_NAMES or is_mcp_config_path(rel_path) or is_skill_md_path(rel_path):
         tier = 0
     elif language in {"python", "javascript", "typescript"}:
         tier = 1
@@ -459,6 +451,7 @@ def collect_source_inventory(
         raise FileNotFoundError(f"Scan target does not exist: {raw_target}")
 
     timed_out_walk = False
+    explicit_manifest_targets: set[str] = set()
     if raw_target.is_file():
         target_parent = raw_target.parent.absolute()
         rel_path = raw_target.name
@@ -508,9 +501,10 @@ def collect_source_inventory(
                 )
                 continue
 
-            included_build_dirs = _included_npm_build_dirs(
-                current_dir, entries, max_file_bytes=max_file_bytes
+            included_build_dirs, manifest_targets = _included_npm_build_dirs(
+                current_dir, entries, root_resolved=root_resolved, max_file_bytes=max_file_bytes
             )
+            explicit_manifest_targets.update(manifest_targets)
             subdirs_to_visit: list[Path] = []
             for entry in entries:
                 if deadline is not None and time.monotonic() >= deadline:
@@ -598,6 +592,9 @@ def collect_source_inventory(
     skipped_budget: list[SkippedFile] = []
     detected_languages: set[str] = set()
     timed_out = timed_out_walk
+    minified_file_count = 0
+    minified_total_bytes = 0
+    max_minified_file_bytes = min(_MAX_MANIFEST_MINIFIED_FILE_BYTES, max_file_bytes)
 
     for rel_path, entry_path in prioritized:
         if deadline is not None and time.monotonic() >= deadline:
@@ -657,6 +654,10 @@ def collect_source_inventory(
             )
             continue
 
+        if len(raw_bytes) > max_file_bytes:
+            skipped_files.append(SkippedFile(path=rel_path, reason="file_too_large"))
+            continue
+
         # Binary content check via NUL byte in prefix
         if b"\x00" in raw_bytes[:8192]:
             skipped_files.append(SkippedFile(path=rel_path, reason="binary_file"))
@@ -676,8 +677,17 @@ def collect_source_inventory(
             continue
 
         if _is_minified(text, language):
-            skipped_files.append(SkippedFile(path=rel_path, reason="minified_file"))
-            continue
+            if (
+                language not in {"javascript", "typescript"}
+                or rel_path not in explicit_manifest_targets
+                or len(raw_bytes) > max_minified_file_bytes
+                or minified_file_count >= _MAX_MANIFEST_MINIFIED_FILES
+                or minified_total_bytes + len(raw_bytes) > _MAX_MANIFEST_MINIFIED_TOTAL_BYTES
+            ):
+                skipped_files.append(SkippedFile(path=rel_path, reason="minified_file"))
+                continue
+            minified_file_count += 1
+            minified_total_bytes += len(raw_bytes)
 
         file_sha = hashlib.sha256(raw_bytes).hexdigest()
         if language in {"python", "javascript", "typescript"}:

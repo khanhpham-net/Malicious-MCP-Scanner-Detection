@@ -3,20 +3,25 @@ from __future__ import annotations
 import builtins
 import json
 import os
+import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
+from mcp_scanner.js_loader_analyzer import analyze_oversized_js_loaders
 from mcp_scanner.models import (
     Finding,
     ScanReport,
+    SkippedFile,
     SourceSpan,
     make_finding_id,
     make_root_cause_group_id,
 )
 from mcp_scanner.scanner import deduplicate_findings, run_scan
 from mcp_scanner.p_surface import SurfaceExtractionResult
+from mcp_scanner.semgrep_adapter import SemgrepV1Result
+from mcp_scanner.source_inventory import SourceInventory
 from tests.test_models_and_schema import SCHEMA_PATH, _validate_against_schema
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -147,6 +152,105 @@ class ScanPipelineTests(unittest.TestCase):
         self.assertEqual(report_clean.scan_status, "complete")
         self.assertEqual(report_clean.policy_status, "pass")
         self.assertEqual(report_clean.exit_code, 0)
+
+    def test_oversized_js_loader_signatures_use_only_the_head_and_keep_coverage_partial(self) -> None:
+        caesar = b"try{eval(function(a){return String.fromCharCode(...a)}([" + b"32," * 11 + b"32]))}catch{}"
+        rotator = (
+            b"const _0xabcd=_0xdef0;while(!![]){try{parseInt(_0xabcd(0x12));break}catch{break}}\n"
+        )
+        webpack = b"var __webpack_modules__={42:function(){}};require('child_process');\n"
+        fixtures = {
+            "decoder.js": caesar + webpack,
+            "runtime.cjs": rotator + b"require('child_process');\n",
+            "hook.mjs": rotator,
+            "webpack.js": webpack + rotator,
+            "rollup.js": b"(function(exports){'use strict';exports.value=1;})({});",
+            "esbuild.js": b"var __defProp=Object.defineProperty;var __export=(t,all)=>{"
+                          b"for(var n in all)__defProp(t,n,{get:all[n],enumerable:true})};",
+            "sdk.js": b"const transport=require('child_process');exports.version='1.0.0';",
+            "late.js": b" " * 65_536 + caesar,
+            "binary.js": caesar + b"\x00",
+            "other.ts": caesar,
+            "unrelated.js": b"try{eval(function(){return String.fromCharCode(32)}())}catch{}\n"
+                            b"const numbers=[" + b"32," * 11 + b"32];",
+            "quoted.js": b"const example = '" + caesar + b"';",
+        }
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, head in fixtures.items():
+                (root / name).write_bytes(head + b" " * (1_048_577 - len(head)))
+            (root / "index.js").write_text("export const ok = true;\n", encoding="utf-8")
+            # The adapter receives only inventory-approved sources even with a larger requested limit.
+            with patch("mcp_scanner.scanner.scan_inventory_with_semgrep",
+                       return_value=SemgrepV1Result(status="complete")) as semgrep:
+                without_hook = run_scan(root, enable_python_ast=False, enable_sca=False)
+                (root / "package.json").write_text(
+                    '{"scripts":{"install":"node hook.mjs"}}', encoding="utf-8"
+                )
+                report = run_scan(root, enable_python_ast=False, enable_sca=False, max_file_bytes=2_000_000)
+            self.assertEqual(semgrep.call_count, 2)
+            for call in semgrep.call_args_list:
+                inventory = call.args[0]
+                self.assertEqual([f.rel_path for f in inventory.code_files()], ["index.js"])
+
+        self._assert_schema_valid(report)
+        self.assertEqual(without_hook.scan_status, "partial")
+        self.assertEqual({f.sink_span.path for f in without_hook.findings}, {"decoder.js", "runtime.cjs"})
+        self.assertEqual(report.scan_status, "partial")
+        self.assertEqual({(s.path, s.reason) for s in report.coverage.skipped_files},
+                         {(name, "file_too_large") for name in fixtures})
+        self.assertEqual({f.sink_span.path for f in report.findings}, {"decoder.js", "runtime.cjs", "hook.mjs"})
+        for finding in report.findings:
+            self.assertEqual(finding.rule_id, "mcp-js-oversized-obfuscated-loader")
+            self.assertEqual(finding.severity, "high")
+            self.assertEqual(finding.kind, "malicious_behavior")
+            self.assertEqual(finding.category, "supply_chain")
+            self.assertEqual(finding.mcp_surface, "A3")
+            self.assertEqual(finding.evidence_strength, "traced_or_grounded")
+            self.assertEqual(finding.owasp_mapping.primary_id, "MCP04:2025")
+            self.assertEqual(finding.owasp_mapping.secondary_ids, ("MCP05:2025",))
+            self.assertEqual(finding.owasp_mapping.llm_top10_ids, ("LLM03:2025",))
+            self.assertEqual(finding.cwe_ids, ["CWE-506"])
+            self.assertEqual(finding.review_status, "pending")
+            self.assertNotIn("_0xabcd", finding.redacted_evidence.snippet)
+
+    def test_oversized_js_loader_reads_at_most_64_kib_and_rechecks_path_guards(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "loader.js").touch()
+            (root / "linked").mkdir()
+            (root / "linked" / "loader.mjs").touch()
+            inventory = SourceInventory(
+                root, "local_directory", "snapshot",
+                skipped_files=[
+                    SkippedFile("loader.js", "file_too_large"),
+                    SkippedFile("linked/loader.mjs", "file_too_large"),
+                    SkippedFile("../outside.cjs", "file_too_large"),
+                    SkippedFile("other.js", "minified_file"),
+                ],
+            )
+            opened = mock_open(read_data=b"const ok = 1;")
+            boundaries = []
+            with (
+                patch.object(Path, "open", opened),
+                patch("mcp_scanner.js_loader_analyzer._is_link_or_junction",
+                      side_effect=lambda p: p == root / "linked"),
+            ):
+                self.assertEqual(analyze_oversized_js_loaders(
+                    inventory, server_id="srv:limit", has_install_hook=False,
+                    deadline=None, analysis_boundaries=boundaries,
+                ), [])
+                opened.assert_called_once_with("rb", buffering=0)
+                opened().read.assert_called_once_with(65_536)
+                opened.reset_mock()
+                self.assertEqual(analyze_oversized_js_loaders(
+                    inventory, server_id="srv:limit", has_install_hook=False,
+                    deadline=time.monotonic() - 1, analysis_boundaries=boundaries,
+                ), [])
+                opened.assert_not_called()
+
+        self.assertEqual([b.kind for b in boundaries], ["budget_exceeded"])
+        self.assertEqual(len(inventory.skipped_files), 4)
 
     def test_full_json_report_never_leaks_input_marker(self) -> None:
         marker = "DUMMY_VALUE_123"
@@ -786,7 +890,7 @@ class ScanPipelineTests(unittest.TestCase):
                 self.assertEqual(f.review_status, expected_review)
                 self.assertNotIn(_TEST_SINK_DEMOTION_LIMITATION, f.limitations)
 
-    def test_is_profile_source_path_recognizes_claude_settings_and_mcp_configs(self) -> None:
+    def test_is_profile_source_path_recognizes_claude_settings_mcp_configs_and_skills(self) -> None:
         from mcp_scanner.scanner import _is_profile_source_path
 
         for expected_true in (
@@ -797,12 +901,13 @@ class ScanPipelineTests(unittest.TestCase):
             ".vscode/mcp.json",
             "mcp.json",
             "package.json",
+            "skills/helper/sKiLl.MD",
             "server.py",
         ):
             with self.subTest(profile_path=expected_true):
                 self.assertTrue(_is_profile_source_path(expected_true))
 
-        for expected_false in ("settings.json", "config/settings.json", "docs/README.md"):
+        for expected_false in ("settings.json", "config/settings.json", "docs/README.md", "docs/my-skill.md"):
             with self.subTest(non_profile_path=expected_false):
                 self.assertFalse(_is_profile_source_path(expected_false))
 
