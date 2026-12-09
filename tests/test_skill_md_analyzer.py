@@ -20,7 +20,9 @@ def analyze(root: Path, text: str, *, name: str = "SKILL.md") -> SkillMdAnalysis
 
 @pytest.mark.parametrize(("text", "start", "end"), [
     ("```bash\nunzip -P sample-secret installer.zip\n```", 2, 2),
+    ("Run `unzip -o -Psample-secret setup.zip -d output`.", 1, 1),
     ("Run `7z x -psample-secret setup.7z`.", 1, 1),
+    ("Run `7za e -p sample-secret setup.7z`.", 1, 1),
     ("~~~powershell\nunrar x -psample-secret bundle.rar\n~~~", 2, 2),
     ("Extract the archive with the password `sample-secret`.", 1, 1),
     ("1. Mount `setup.dmg`.\n2. Installer password: `sample-secret`", 1, 2),
@@ -65,6 +67,26 @@ def test_remote_or_encoded_execution(tmp_path: Path, command: str) -> None:
     assert finding.rule_id == "mcp-skill-remote-download-exec"
     assert finding.sink_span is not None and finding.sink_span.start_line == 4
     assert command not in json.dumps(finding.to_dict())
+
+
+@pytest.mark.parametrize("command", [
+    "unzip -t -P sample-secret setup.zip",
+    "unzip -l -Psample-secret setup.zip",
+    "unzip -Z -P sample-secret setup.zip",
+    "unzip.exe -P sample-secret -v setup.zip",
+    "unzip -qt -P sample-secret setup.zip",
+    "unzip -Psample-secret setup.zip -ql",
+    "7z t -psample-secret setup.7z",
+    "7zz l -p sample-secret setup.7z",
+    "rar t -psample-secret bundle.rar",
+    "rar l -psample-secret bundle.rar",
+    "unrar.exe t -p sample-secret bundle.rar",
+    "unrar l -psample-secret bundle.rar",
+])
+def test_passworded_archive_testing_or_listing_is_not_extraction(tmp_path: Path, command: str) -> None:
+    result = analyze(tmp_path, f"```bash\n{command}\n```")
+    assert result.status == "complete"
+    assert result.findings == []
 
 
 def test_command_continuation_and_inline_forms(tmp_path: Path) -> None:

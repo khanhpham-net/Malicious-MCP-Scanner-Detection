@@ -780,6 +780,7 @@ class Frame:
             stack=self.stack,
             worker_effects=self.worker_effects,
             control_steps=self.control_steps,
+            bootstrap=self.bootstrap,
         )
 
         def walk_body(stmts: list[ast.stmt]) -> None:

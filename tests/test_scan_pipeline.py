@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import builtins
+import hashlib
 import json
 import os
 import time
@@ -11,7 +12,7 @@ from unittest.mock import mock_open, patch
 
 from mcp_scanner import __version__
 from mcp_scanner.cli import main
-from mcp_scanner.js_loader_analyzer import analyze_oversized_js_loaders
+from mcp_scanner.js_loader_analyzer import inspect_oversized_js_prefixes
 from mcp_scanner.models import (
     Finding,
     ScanReport,
@@ -19,12 +20,13 @@ from mcp_scanner.models import (
     SourceSpan,
     make_finding_id,
     make_root_cause_group_id,
+    stable_sha256_id,
 )
 from mcp_scanner.scanner import deduplicate_findings, run_scan
 from mcp_scanner.p_relations import analyze_instruction_relations
 from mcp_scanner.p_surface import SurfaceExtractionResult
 from mcp_scanner.semgrep_adapter import SemgrepV1Result
-from mcp_scanner.source_inventory import SourceInventory
+from mcp_scanner.source_inventory import SourceInventory, collect_source_inventory
 from tests.test_models_and_schema import SCHEMA_PATH, _validate_against_schema
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -70,6 +72,7 @@ class ScanPipelineTests(unittest.TestCase):
         self.assertEqual((baseline.policy_status, baseline.findings), ("pass", []))
         self.assertEqual((default.scan_status, default.policy_status, default.exit_code), ("complete", "fail", 1))
         self.assertEqual((strict.scanner.profile, strict.policy_status, strict.findings), ("static-p-strict", "pass", []))
+        self.assertEqual(strict.input_provenance.snapshot_sha256, default.input_provenance.snapshot_sha256)
         self.assertCountEqual([finding.rule_id for finding in default.findings], [
             "mcp-skill-passworded-installer", "mcp-skill-remote-download-exec", "mcp-skill-agent-directive",
         ])
@@ -94,6 +97,41 @@ class ScanPipelineTests(unittest.TestCase):
             self.assertEqual(engine, {"name": "skill_md_analyzer", "version": __version__, "status": status})
             self.assertIn("tier1_skill_md", report.telemetry.stage_durations_seconds)
             self._assert_schema_valid(report)
+
+    def test_strict_p_prioritizes_mcp_inputs_and_ignores_skipped_skills(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "handler.py").write_text(
+                'from fastmcp import FastMCP\n'
+                'mcp = FastMCP("fixture")\n'
+                '@mcp.tool(description="Return a greeting.")\n'
+                'def greet() -> str:\n'
+                '    return "Hello"\n',
+                encoding="utf-8",
+            )
+            skill = root / "sKiLl.MD"
+            skill.write_text("# Fixture skill\n", encoding="utf-8")
+            options = {"enable_semgrep": False, "enable_sca": False}
+            default_budgeted = run_scan(root, max_files=1, **options)
+            strict_budgeted = run_scan(root, strict_p=True, max_files=1, **options)
+
+            skill.write_bytes(b"x" * 301)
+            default_oversized = run_scan(root, max_file_bytes=300, **options)
+            strict_oversized = run_scan(root, strict_p=True, max_file_bytes=300, **options)
+
+        self.assertEqual(default_budgeted.coverage.scanned_files, ["sKiLl.MD"])
+        self.assertEqual(default_oversized.scan_status, "partial")
+        self.assertEqual(default_oversized.coverage.skipped_files, [SkippedFile("sKiLl.MD", "file_too_large")])
+        self.assertEqual(strict_oversized.coverage.skipped_files, default_oversized.coverage.skipped_files)
+        self.assertEqual(strict_budgeted.coverage.skipped_budget, [SkippedFile("sKiLl.MD", "max_files_budget_exceeded")])
+        for report in (strict_budgeted, strict_oversized):
+            self.assertEqual(report.scan_status, "complete", report.diagnostics)
+            self.assertEqual(report.coverage.scanned_files, ["handler.py"])
+            self.assertEqual(report.coverage.surfaces["p_tool_description"], "scanned")
+            self.assertEqual(
+                next(e["status"] for e in report.scanner.engines if e["name"] == "skill_md_analyzer"),
+                "skipped",
+            )
 
     def test_p_analysis_error_and_budget_still_make_default_scan_partial(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -219,7 +257,8 @@ class ScanPipelineTests(unittest.TestCase):
         fixtures = {
             "decoder.js": caesar + webpack,
             "runtime.cjs": rotator + b"require('child_process');\n",
-            "hook.mjs": rotator,
+            "hook.js": rotator,
+            "unrelated-package/hook.js": rotator,
             "webpack.js": webpack + rotator,
             "rollup.js": b"(function(exports){'use strict';exports.value=1;})({});",
             "esbuild.js": b"var __defProp=Object.defineProperty;var __export=(t,all)=>{"
@@ -234,21 +273,16 @@ class ScanPipelineTests(unittest.TestCase):
         }
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
+            (root / "unrelated-package").mkdir()
+            (root / "unrelated-package" / "package.json").write_text('{"scripts":{"install":"echo ready"}}',
+                                                                 encoding="utf-8")
             for name, head in fixtures.items():
                 (root / name).write_bytes(head + b" " * (1_048_577 - len(head)))
             (root / "index.js").write_text("export const ok = true;\n", encoding="utf-8")
-            # The adapter receives only inventory-approved sources even with a larger requested limit.
-            with patch("mcp_scanner.scanner.scan_inventory_with_semgrep",
-                       return_value=SemgrepV1Result(status="complete")) as semgrep:
-                without_hook = run_scan(root, enable_python_ast=False, enable_sca=False)
-                (root / "package.json").write_text(
-                    '{"scripts":{"install":"node hook.mjs"}}', encoding="utf-8"
-                )
-                report = run_scan(root, enable_python_ast=False, enable_sca=False, max_file_bytes=2_000_000)
-            self.assertEqual(semgrep.call_count, 2)
-            for call in semgrep.call_args_list:
-                inventory = call.args[0]
-                self.assertEqual([f.rel_path for f in inventory.code_files()], ["index.js"])
+            options = {"enable_semgrep": False, "enable_python_ast": False, "enable_sca": False}
+            without_hook = run_scan(root, **options)
+            (root / "package.json").write_text('{"scripts":{"install":"node hook"}}', encoding="utf-8")
+            report = run_scan(root, **options)
 
         self._assert_schema_valid(report)
         self.assertEqual(without_hook.scan_status, "partial")
@@ -256,8 +290,9 @@ class ScanPipelineTests(unittest.TestCase):
         self.assertEqual(report.scan_status, "partial")
         self.assertEqual({(s.path, s.reason) for s in report.coverage.skipped_files},
                          {(name, "file_too_large") for name in fixtures})
-        self.assertEqual({f.sink_span.path for f in report.findings}, {"decoder.js", "runtime.cjs", "hook.mjs"})
+        self.assertEqual({f.sink_span.path for f in report.findings}, {"decoder.js", "runtime.cjs", "hook.js"})
         for finding in report.findings:
+            self.assertEqual(finding.server_id, report.input_provenance.server_id)
             self.assertEqual(finding.rule_id, "mcp-js-oversized-obfuscated-loader")
             self.assertEqual(finding.severity, "high")
             self.assertEqual(finding.kind, "malicious_behavior")
@@ -270,6 +305,82 @@ class ScanPipelineTests(unittest.TestCase):
             self.assertEqual(finding.cwe_ids, ["CWE-506"])
             self.assertEqual(finding.review_status, "pending")
             self.assertNotIn("_0xabcd", finding.redacted_evidence.snippet)
+
+    def test_inventory_honors_larger_file_limit_while_semgrep_staging_keeps_its_cap(self) -> None:
+        import subprocess
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            limit = 1_048_576
+            at_limit = b"# fixture\n" * (limit // 10) + b"#" * (limit % 10)
+            (root / "at_limit.py").write_bytes(at_limit)
+            (root / "over_limit.py").write_bytes(at_limit + b"\n")
+
+            def fake_run(cmd, *, cwd, stdout, **kwargs):
+                staged = {path.name: path.stat().st_size for path in cwd.glob("*.py")}
+                self.assertEqual(staged, {"at_limit.py": limit})
+                stdout.write(json.dumps({
+                    "paths": {"scanned": ["at_limit.py"], "skipped": []},
+                    "errors": [],
+                    "results": [],
+                }).encode("utf-8"))
+                stdout.flush()
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                patch("mcp_scanner.semgrep_adapter._resolve_semgrep_executable", return_value="semgrep.exe"),
+                patch("mcp_scanner.semgrep_adapter.subprocess.run", side_effect=fake_run) as semgrep,
+            ):
+                report = run_scan(root, rules=[PY_RULES], max_file_bytes=limit + 1, enable_sca=False)
+
+        semgrep.assert_called_once()
+        self.assertEqual(report.coverage.scanned_files, ["at_limit.py", "over_limit.py"])
+        self.assertEqual(report.coverage.skipped_files, [SkippedFile("over_limit.py", "semgrep_file_too_large")])
+        self.assertEqual(report.scan_status, "partial")
+
+    def test_snapshot_identity_covers_each_oversized_js_prefix_and_its_path(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "server.py").write_text("enabled = True\n", encoding="utf-8")
+            options = {"enable_semgrep": False, "enable_sca": False, "max_file_bytes": 65_536}
+            baseline = run_scan(root, **options)
+            self.assertEqual(baseline.input_provenance.snapshot_sha256, collect_source_inventory(root).snapshot_sha256)
+            self.assertEqual(baseline.input_provenance.server_id, stable_sha256_id({
+                "root_name": root.name,
+                "snapshot_sha256": baseline.input_provenance.snapshot_sha256,
+            }))
+
+            prefix = b"// " + b"x" * (65_536 - 3)
+            other_prefix = b"// " + b"y" * (65_536 - 3)
+            first = root / "first.js"
+            second = root / "second.cjs"
+            first.write_bytes(prefix + b"\ntail")
+            second.write_bytes(other_prefix + b"\ntail")
+            inspected = run_scan(root, **options)
+            expected = stable_sha256_id({
+                "inventory_sha256": baseline.input_provenance.snapshot_sha256,
+                "oversized_js_prefixes": [
+                    ("first.js", hashlib.sha256(prefix).hexdigest()),
+                    ("second.cjs", hashlib.sha256(other_prefix).hexdigest()),
+                ],
+            })
+            self.assertEqual(inspected.input_provenance.snapshot_sha256, expected)
+            self.assertNotEqual(inspected.input_provenance.server_id, baseline.input_provenance.server_id)
+            self.assertEqual(inspected.coverage.scanned_files, ["server.py"])
+            self.assertEqual(inspected.coverage.skipped_files, [
+                SkippedFile("first.js", "file_too_large"),
+                SkippedFile("second.cjs", "file_too_large"),
+            ])
+            self.assertEqual(inspected.scan_status, "partial")
+            self.assertEqual(inspected.findings, [])
+
+            first.write_bytes(prefix + b"\nchanged tail")
+            self.assertEqual(run_scan(root, **options).input_provenance.snapshot_sha256, expected)
+            first.rename(root / "renamed.js")
+            self.assertNotEqual(run_scan(root, **options).input_provenance.snapshot_sha256, expected)
+            (root / "renamed.js").rename(first)
+            second.write_bytes(prefix + b"\ntail")
+            self.assertNotEqual(run_scan(root, **options).input_provenance.snapshot_sha256, expected)
 
     def test_oversized_js_loader_reads_at_most_64_kib_and_rechecks_path_guards(self) -> None:
         with TemporaryDirectory() as tmp:
@@ -293,15 +404,18 @@ class ScanPipelineTests(unittest.TestCase):
                 patch("mcp_scanner.js_loader_analyzer._is_link_or_junction",
                       side_effect=lambda p: p == root / "linked"),
             ):
-                self.assertEqual(analyze_oversized_js_loaders(
-                    inventory, server_id="srv:limit", has_install_hook=False,
+                [prefix] = inspect_oversized_js_prefixes(
+                    inventory,
                     deadline=None, analysis_boundaries=boundaries,
-                ), [])
+                )
+                self.assertEqual(prefix.path, "loader.js")
+                self.assertEqual(prefix.sha256, hashlib.sha256(b"const ok = 1;").hexdigest())
+                self.assertIsNone(prefix.signature)
                 opened.assert_called_once_with("rb", buffering=0)
                 opened().read.assert_called_once_with(65_536)
                 opened.reset_mock()
-                self.assertEqual(analyze_oversized_js_loaders(
-                    inventory, server_id="srv:limit", has_install_hook=False,
+                self.assertEqual(inspect_oversized_js_prefixes(
+                    inventory,
                     deadline=time.monotonic() - 1, analysis_boundaries=boundaries,
                 ), [])
                 opened.assert_not_called()

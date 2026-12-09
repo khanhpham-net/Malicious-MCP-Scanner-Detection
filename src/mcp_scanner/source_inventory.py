@@ -195,7 +195,7 @@ def _included_npm_build_dirs(
         return set(), set()
 
     targets: set[str] = set()
-    browser_paths: list[str] = []
+    build_paths: list[str] = []
     try:
         if pkg_path.stat().st_size <= max_file_bytes:
             with pkg_path.open("rb") as stream:
@@ -205,14 +205,20 @@ def _included_npm_build_dirs(
                 manifest_paths = extract_manifest_target_paths(payload)
                 targets = manifest_paths["entrypoints"] | manifest_paths["install_hooks"]
                 # Preserve browser-based build-directory inclusion for existing npm snapshots.
-                browser_paths = [
+                build_paths = [
                     path.strip().replace("\\", "/").removeprefix("./")
                     for path in _manifest_path_strings(payload.get("browser"))
                 ]
+                # Wildcard exports select build directories without admitting any minified file.
+                build_paths.extend(
+                    path[2:].partition("*")[0]
+                    for path in _manifest_path_strings(payload.get("exports"))
+                    if path.startswith("./") and "*" in path
+                )
     except (OSError, ValueError, RecursionError):
         pass
 
-    referenced = {target.partition("/")[0] for target in targets.union(browser_paths)} & present_build_dirs
+    referenced = {target.partition("/")[0] for target in targets.union(build_paths)} & present_build_dirs
     if not referenced and not has_src_dir and not has_direct_code:
         referenced = present_build_dirs
     return referenced, {
@@ -401,12 +407,14 @@ def is_skill_md_path(rel_path: str) -> bool:
     return Path(rel_path.replace("\\", "/")).name.lower() == "skill.md"
 
 
-def _priority_key(rel_path: str, language: str) -> tuple[int, int, str]:
+def _priority_key(rel_path: str, language: str, *, strict_p: bool) -> tuple[int, int, str]:
     """Deterministic reachability-oriented ordering before applying max_files budget."""
     parts = rel_path.split("/")
     name = parts[-1].lower()
     depth = len(parts)
-    if name in ENTRYPOINT_NAMES or is_mcp_config_path(rel_path) or is_skill_md_path(rel_path):
+    if is_skill_md_path(rel_path):
+        tier = 4 if strict_p else 0
+    elif name in ENTRYPOINT_NAMES or is_mcp_config_path(rel_path):
         tier = 0
     elif language in {"python", "javascript", "typescript"}:
         tier = 1
@@ -435,6 +443,7 @@ def collect_source_inventory(
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     max_files: int = DEFAULT_MAX_FILES,
     deadline: float | None = None,
+    strict_p: bool = False,
 ) -> SourceInventory:
     """Collect a resilient static SourceInventory for a file or directory snapshot."""
     if max_file_bytes <= 0:
@@ -585,7 +594,7 @@ def collect_source_inventory(
     # Deterministic reachability prioritization before applying max_files budget
     prioritized = sorted(
         candidates,
-        key=lambda item: _priority_key(item[0], _classify_language(item[1])),
+        key=lambda item: _priority_key(item[0], _classify_language(item[1]), strict_p=strict_p),
     )
 
     records: list[SourceFileRecord] = []
@@ -598,7 +607,7 @@ def collect_source_inventory(
 
     for rel_path, entry_path in prioritized:
         if deadline is not None and time.monotonic() >= deadline:
-            timed_out = True
+            timed_out |= not (strict_p and is_skill_md_path(rel_path))
             skipped_budget.append(SkippedFile(path=rel_path, reason="deadline_exceeded"))
             continue
 

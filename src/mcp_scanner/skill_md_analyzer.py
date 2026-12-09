@@ -132,7 +132,9 @@ def _literal_password(value: str) -> bool:
 
 
 def _passworded_command(program: str, args: list[str]) -> bool:
-    if program in {"unzip", "unzip.exe"}:
+    unzip = program in {"unzip", "unzip.exe"}
+    # The other archive tools identify extraction explicitly with x or e.
+    if unzip:
         prefix = "-P"
     elif program.removesuffix(".exe") in {"7z", "7za", "7zz", "rar", "unrar"} and args and args[0].lower() in {"x", "e"}:
         prefix = "-p"
@@ -142,6 +144,11 @@ def _passworded_command(program: str, args: list[str]) -> bool:
         if arg.startswith(prefix):
             password = arg[len(prefix):] or (args[index + 1] if index + 1 < len(args) else "")
             remaining = args[:index] + args[index + (1 if arg != prefix else 2):]
+            if unzip:
+                options = remaining[:remaining.index("--")] if "--" in remaining else remaining
+                # Mode flags can be bundled. d, P and x can introduce a value.
+                if any(re.match(r"^-[^dPx-]*[tlZv]", option) for option in options):
+                    return False
             return _literal_password(password) and any(_ARCHIVE.search(item) for item in remaining)
     return False
 
@@ -182,7 +189,8 @@ class _Command:
 
 
 def _parse_commands(line: str) -> Iterator[_Command]:
-    for operands, separator, stdout_path in _shell_command_segments(line):
+    segments, _ = _shell_command_segments(line)
+    for operands, separator, stdout_path in segments:
         program, executable, args = _program_and_args(operands)
         yield _Command(program, executable, [arg.value for arg in args], separator, stdout_path)
 

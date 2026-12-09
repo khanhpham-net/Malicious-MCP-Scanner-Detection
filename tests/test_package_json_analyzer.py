@@ -370,6 +370,45 @@ class PackageJsonAnalyzerTests(unittest.TestCase):
         self.assertEqual(report.exit_code, 2)
         self.assertLessEqual(report.trust_score.displayed_score, 60)
 
+    def test_install_hook_keeps_completed_commands_before_unparsed_shell_syntax(self) -> None:
+        from mcp_scanner.scanner import run_scan
+
+        for trailing in (
+            "(node nested.js)",
+            "echo `node nested.js`",
+            'echo "`node nested.js`"',
+            "cat <<EOF\nnode nested.js\nEOF",
+        ):
+            with self.subTest(trailing=trailing), TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "ready.js").write_text("console.log('ready');\n", encoding="utf-8")
+                (root / "package.json").write_text(json.dumps({"scripts": {
+                    "install": f"npm run setup && {trailing}",
+                    "setup": "node ready.js; node missing.js",
+                }}), encoding="utf-8")
+
+                result = analyze_package_json_files(collect_source_inventory(root), server_id="srv:partial")
+                self.assertEqual(result.status, "partial")
+                self.assertEqual(set(result.install_script_provenance), {"ready.js"})
+                self.assertCountEqual(
+                    [(item["kind"], item["reason"]) for item in result.diagnostics],
+                    [
+                        ("lifecycle_script_uninspected", "missing_in_snapshot"),
+                        ("lifecycle_script_unparsed", "unparsed_shell_syntax"),
+                    ],
+                )
+                self.assertTrue(any("unparsed shell syntax" in b.detail for b in result.analysis_boundaries))
+
+                (root / "package.json").write_text(
+                    json.dumps({"scripts": {"install": f"echo ready; {trailing}"}}),
+                    encoding="utf-8",
+                )
+                (root / "ready.js").unlink()
+                report = run_scan(root, enable_semgrep=False, enable_sca=False)
+                self.assertEqual(report.scan_status, "partial")
+                self.assertEqual(report.coverage.scanned_files, ["package.json"])
+                self.assertTrue(any("unparsed shell syntax" in b.detail for b in report.coverage.analysis_boundaries))
+
     def test_install_hook_local_script_present_benign_vs_malicious_and_case_sensitivity(self) -> None:
         # 1. Benign present install script + benign console.log URL + non-executed postInstall case -> 0 findings, complete
         with TemporaryDirectory() as tmp:

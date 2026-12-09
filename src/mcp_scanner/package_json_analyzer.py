@@ -206,6 +206,7 @@ _REDIRECTION_RE = re.compile(_REDIRECTION)
 _FINGERPRINT_RE = re.compile(r"\$\(\s*(hostname|uname|whoami|id)(?=\s|\))[^()]*\)")
 _DOUBLE_QUOTED_ESCAPE_RE = re.compile(r'\\(["\\$\x60\n])')
 _ACTIVE_FINGERPRINT_RE = re.compile(r"\\[\s\S]|" + _FINGERPRINT_RE.pattern)
+_QUOTED_BACKTICK_RE = re.compile(r"\\[\s\S]|(\x60)")
 
 
 @dataclass(frozen=True)
@@ -214,17 +215,10 @@ class _Operand:
     fingerprints: frozenset[str]
 
 
-def _shell_commands(cmd: str) -> Iterator[list[_Operand]]:
-    for operands, _, _ in _shell_command_segments(cmd):
-        if operands:
-            yield operands
-
-
-def _shell_command_segments(cmd: str) -> Iterator[tuple[list[_Operand], str, str | None]]:
-    """Read simple shell commands, preserving quoted operands and literal substitutions."""
+def _shell_command_segments(cmd: str) -> tuple[list[tuple[list[_Operand], str, str | None]], bool]:
+    """Return completed simple commands and whether the entire shell string was parsed."""
     if len(cmd) > _MAX_SHELL_COMMAND_CHARS:
-        return
-    # Reject unparsed syntax as a whole so it cannot expose a nested command as a new segment.
+        return [], False
     commands: list[tuple[list[_Operand], str, str | None]] = []
     operands: list[_Operand] = []
     parts: list[str] = []
@@ -234,7 +228,8 @@ def _shell_command_segments(cmd: str) -> Iterator[tuple[list[_Operand], str, str
     for match in _SHELL_PART_RE.finditer(cmd):
         part = match[0]
         if part in {"'", '"', "(", ")", "\x60", "<<"}:
-            return
+            # Keep completed segments, but do not parse commands inside unsupported syntax.
+            return commands, False
         if part.startswith("#") and not parts:
             continue
         separator = part in {";", "&", "|", "&&", "||", "\n"}
@@ -259,6 +254,8 @@ def _shell_command_segments(cmd: str) -> Iterator[tuple[list[_Operand], str, str
             parts.append(part[1:-1])
         elif part.startswith('"'):
             quoted = part[1:-1]
+            if any(match[1] for match in _QUOTED_BACKTICK_RE.finditer(quoted)):
+                return commands, False
             # Skip any escape before looking for active substitutions.
             fingerprints.update(
                 sub[1] for sub in _ACTIVE_FINGERPRINT_RE.finditer(quoted)
@@ -280,7 +277,7 @@ def _shell_command_segments(cmd: str) -> Iterator[tuple[list[_Operand], str, str
             stdout_path = "".join(parts)
     if operands:
         commands.append((operands, "", stdout_path))
-    yield from commands
+    return commands, True
 
 
 def _program_and_args(operands: list[_Operand]) -> tuple[str, str, list[_Operand]]:
@@ -299,8 +296,9 @@ def _extract_local_script_targets(
     referenced_scripts_out: list[str] | None = None,
 ) -> list[str]:
     """Extract local script paths invoked by install-time interpreters without executing cmd."""
+    segments, _ = _shell_command_segments(cmd)
     return _local_script_targets(
-        _shell_commands(cmd),
+        (operands for operands, _, _ in segments if operands),
         defined_scripts=defined_scripts,
         referenced_scripts_out=referenced_scripts_out,
     )
@@ -450,7 +448,7 @@ def _walk_script_commands(
     *,
     max_depth: int = 3,
     deadline: float | None = None,
-) -> Iterator[tuple[str, list[list[_Operand]], list[str]]]:
+) -> Iterator[tuple[str, list[list[_Operand]], list[str], bool]]:
     """Walk named npm scripts in breadth-first order, with case-sensitive cycle detection."""
     queue = deque([(name, 0)])
     visited = {name}
@@ -459,12 +457,13 @@ def _walk_script_commands(
         cmd = scripts.get(script_name)
         if not isinstance(cmd, str) or not cmd.strip():
             continue
-        commands = list(_shell_commands(cmd))
+        segments, complete = _shell_command_segments(cmd)
+        commands = [operands for operands, _, _ in segments if operands]
         references: list[str] = []
         targets = _local_script_targets(
             commands, defined_scripts=scripts, referenced_scripts_out=references
         )
-        yield cmd, commands, targets
+        yield cmd, commands, targets, complete
         if depth < max_depth:
             for reference in references:
                 if reference not in visited:
@@ -505,7 +504,7 @@ def _manifest_entrypoint_strings(
             yield target
     scripts = payload.get("scripts")
     if isinstance(scripts, dict):
-        for _, _, targets in _walk_script_commands(
+        for _, _, targets, _ in _walk_script_commands(
             scripts, "start", max_depth=max_depth, deadline=deadline
         ):
             yield from targets
@@ -521,7 +520,7 @@ def extract_manifest_target_paths(payload: dict, *, max_depth: int = 3) -> dict[
     scripts = payload.get("scripts")
     if isinstance(scripts, dict):
         for hook in _INSTALL_LIFECYCLE_HOOKS:
-            for _, _, paths in _walk_script_commands(scripts, hook, max_depth=max_depth):
+            for _, _, paths, _ in _walk_script_commands(scripts, hook, max_depth=max_depth):
                 for raw_path in paths:
                     path, _ = _resolve_script_rel_path("package.json", raw_path)
                     if path is not None:
@@ -1184,12 +1183,14 @@ def _analyze_single_package_json(
         legacy_rule = None
         new_rules: dict[str, _LifecycleRule] = {}
         local_targets: dict[str, None] = {}
-        for cur_cmd, commands, targets in _walk_script_commands(
+        unparsed_hook = False
+        for cur_cmd, commands, targets, complete in _walk_script_commands(
             scripts, hook_name, max_depth=3 if install_hook else 0, deadline=deadline
         ):
             if legacy_rule is None:
                 legacy_rule = _match_legacy_lifecycle_rule(cur_cmd)
             if install_hook:
+                unparsed_hook |= not complete
                 local_targets.update(dict.fromkeys(targets))
                 if _HOST_DATA_TRANSFER.rule_id not in new_rules and _has_host_data_transfer(commands):
                     new_rules[_HOST_DATA_TRANSFER.rule_id] = _HOST_DATA_TRANSFER
@@ -1200,6 +1201,17 @@ def _analyze_single_package_json(
             findings.append(_build_lifecycle_finding(legacy_rule, span, server_id=server_id, hook=hook_name))
         for rule in new_rules.values():
             findings.append(_build_lifecycle_finding(rule, span, server_id=server_id, hook=hook_name))
+
+        if unparsed_hook:
+            detail = f"Install lifecycle hook '{hook_name}' contains unparsed shell syntax."
+            diagnostics.append({
+                "kind": "lifecycle_script_unparsed",
+                "path": record.rel_path,
+                "hook": hook_name,
+                "reason": "unparsed_shell_syntax",
+                "message": detail,
+            })
+            boundaries.append(AnalysisBoundary(kind="external_lib", location=record.rel_path, detail=detail))
 
         for raw_target in local_targets:
             if deadline is not None and time.monotonic() >= deadline:
@@ -1224,7 +1236,6 @@ def _analyze_single_package_json(
                 )
                 continue
 
-            install_hook_paths.add(resolved_rel)
             # Resolve exact path or Node/TS extensionless fallback
             candidates = [resolved_rel]
             if "." not in posixpath.basename(resolved_rel):
@@ -1232,13 +1243,12 @@ def _analyze_single_package_json(
                     [f"{resolved_rel}{ext}" for ext in (".js", ".cjs", ".mjs", ".ts", ".mts", ".cts")]
                 )
 
-            target_rec: SourceFileRecord | None = None
-            matched_rel = resolved_rel
-            for cand in candidates:
-                if cand in files_by_rel:
-                    target_rec = files_by_rel[cand]
-                    matched_rel = cand
-                    break
+            matched_rel = next(
+                (path for path in candidates if path in files_by_rel or path in errors_by_rel or path in skipped_by_rel),
+                resolved_rel,
+            )
+            install_hook_paths.add(matched_rel)
+            target_rec = files_by_rel.get(matched_rel)
 
             if target_rec is not None and target_rec.text is not None:
                 if target_rec.language in _SUPPORTED_SCRIPT_LANGUAGES:
@@ -1272,14 +1282,9 @@ def _analyze_single_package_json(
                     )
             else:
                 # Target script is missing, quarantined, or skipped -> coverage gap (partial), NOT an ungrounded ALERT
-                uninspected_reason = "missing_in_snapshot"
-                for cand in candidates:
-                    if cand in errors_by_rel:
-                        uninspected_reason = errors_by_rel[cand]
-                        break
-                    if cand in skipped_by_rel:
-                        uninspected_reason = skipped_by_rel[cand]
-                        break
+                uninspected_reason = errors_by_rel.get(matched_rel) or skipped_by_rel.get(
+                    matched_rel, "missing_in_snapshot"
+                )
                 diagnostics.append(
                     {
                         "kind": "lifecycle_script_uninspected",

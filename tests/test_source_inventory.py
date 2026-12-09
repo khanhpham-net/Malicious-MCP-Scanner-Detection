@@ -37,6 +37,26 @@ class SourceInventoryTests(unittest.TestCase):
         self.assertEqual(standalone.files, [])
         self.assertEqual([(s.path, s.reason) for s in standalone.skipped_files], [("start.js", "minified_file")])
 
+    def test_wildcard_exports_include_build_directories_without_admitting_minified_matches(self) -> None:
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("src", "dist", "build"):
+                (root / name).mkdir()
+            (root / "package.json").write_text(json.dumps({
+                "exports": {"./*": {"import": ["./dist/*.js", None]}},
+            }), encoding="utf-8")
+            (root / "src" / "index.ts").write_text("export const ok = true;\n", encoding="utf-8")
+            (root / "dist" / "index.js").write_text("exports.ok = true;\n", encoding="utf-8")
+            (root / "dist" / "bundle.js").write_bytes(b"x;" * 800)
+            (root / "build" / "stale.js").write_text("exports.ok = false;\n", encoding="utf-8")
+
+            inventory = collect_source_inventory(root)
+
+        self.assertEqual({f.rel_path for f in inventory.js_ts_files()}, {"dist/index.js", "src/index.ts"})
+        self.assertEqual({(s.path, s.reason) for s in inventory.skipped_files}, {
+            ("build", "ignored_directory"), ("dist/bundle.js", "minified_file"),
+        })
+
     def test_manifest_minified_sources_respect_count_byte_and_inventory_budgets(self) -> None:
         with TemporaryDirectory() as tmp:
             root = Path(tmp)

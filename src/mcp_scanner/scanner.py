@@ -48,7 +48,7 @@ from .p_js import extract_js_surfaces
 from .p_tool_result import extract_python_tool_results
 from .p_relations import analyze_instruction_relations, RELATION_VERSION
 from .taxonomy_mapper import JS_INSTALL_RECON_RULE, apply_taxonomy_mappings
-from .js_loader_analyzer import analyze_oversized_js_loaders
+from .js_loader_analyzer import analyze_oversized_js_loaders, inspect_oversized_js_prefixes
 from .mcp_config_analyzer import McpConfigAnalysisResult, analyze_mcp_config_files
 from .package_json_analyzer import PackageJsonAnalysisResult, analyze_package_json_files
 from .sca_adapter import ScaAnalysisResult, analyze_sca_offline
@@ -154,11 +154,13 @@ def _is_profile_source_path(rel_path: str) -> bool:
     return False
 
 
-def _uncovered_skipped_reasons(inventory: SourceInventory) -> list[str]:
+def _uncovered_skipped_reasons(inventory: SourceInventory, *, strict_p: bool = False) -> list[str]:
     """Identify skipped inventory entries that represent real static coverage gaps."""
     link_counts: dict[str, int] = {}
     profile_counts: dict[str, int] = {}
     for item in inventory.skipped_files:
+        if strict_p and is_skill_md_path(item.path):
+            continue
         if item.reason in _UNCONDITIONALLY_UNCOVERED_SKIP_REASONS:
             link_counts[item.reason] = link_counts.get(item.reason, 0) + 1
         elif item.reason in _PROFILE_UNCOVERED_SKIP_REASONS and _is_profile_source_path(item.path):
@@ -951,10 +953,10 @@ def run_scan(
         inventory = collect_source_inventory(
             target,
             input_kind=input_kind,
-            # Stage 4 stages inventory-approved code, so enforce its file-size ceiling here.
-            max_file_bytes=min(max_file_bytes, DEFAULT_MAX_FILE_BYTES),
+            max_file_bytes=max_file_bytes,
             max_files=max_files,
             deadline=deadline,
+            strict_p=strict_p,
         )
     except (FileNotFoundError, OSError, ValueError) as error:
         elapsed = time.monotonic() - scan_start
@@ -1000,10 +1002,6 @@ def run_scan(
         f"{len(inventory.files)} file(s), {stage_durations['tier1_inventory'] * 1000:.0f}ms",
     )
 
-    resolved_server_id = server_id or stable_sha256_id(
-        {"root_name": inventory.root.name, "snapshot_sha256": inventory.snapshot_sha256}
-    )
-
     if inventory.timed_out:
         analysis_boundaries.append(
             AnalysisBoundary(
@@ -1012,6 +1010,22 @@ def run_scan(
                 detail="Source inventory reached analysis cutoff deadline.",
             )
         )
+
+    # Prefix inspections contribute to identity before any analyzer emits finding IDs.
+    t0 = time.monotonic()
+    inspected_prefixes = inspect_oversized_js_prefixes(
+        inventory, deadline=deadline, analysis_boundaries=analysis_boundaries
+    )
+    snapshot_sha256 = inventory.snapshot_sha256
+    if inspected_prefixes:
+        snapshot_sha256 = stable_sha256_id({
+            "inventory_sha256": snapshot_sha256,
+            "oversized_js_prefixes": sorted((prefix.path, prefix.sha256) for prefix in inspected_prefixes),
+        })
+    stage_durations["tier1_js_loader_heads"] = time.monotonic() - t0
+    resolved_server_id = server_id or stable_sha256_id(
+        {"root_name": inventory.root.name, "snapshot_sha256": snapshot_sha256}
+    )
 
     # Stage 2: package.json static analysis (Branch C)
     _notify("package_json:start", "Inspecting package.json manifests")
@@ -1029,13 +1043,11 @@ def run_scan(
 
     t0 = time.monotonic()
     loader_findings = analyze_oversized_js_loaders(
-        inventory,
+        inspected_prefixes,
         server_id=resolved_server_id,
-        has_install_hook=bool(pkg_result.install_hook_paths or pkg_result.install_script_provenance),
-        deadline=deadline,
-        analysis_boundaries=analysis_boundaries,
+        install_hook_paths=pkg_result.install_hook_paths,
     )
-    stage_durations["tier1_js_loader_heads"] = time.monotonic() - t0
+    stage_durations["tier1_js_loader_heads"] += time.monotonic() - t0
 
     # Stage 2b: MCP launcher configuration static analysis
     _notify("mcp_config:start", "Inspecting MCP launcher configurations")
@@ -1337,14 +1349,20 @@ def run_scan(
         partial_reasons.append("Strict P coverage is incomplete")
     if skill_result.status == "partial":
         partial_reasons.append("Skill Markdown analysis reached cutoff deadline")
-    if inventory.read_errors:
-        partial_reasons.append(f"{len(inventory.read_errors)} file(s) unreadable (IO/AV error)")
-    if inventory.skipped_budget:
-        partial_reasons.append(f"{len(inventory.skipped_budget)} file(s) skipped due to budget/deadline")
+    uncovered_read_errors = [
+        error for error in inventory.read_errors if not strict_p or not is_skill_md_path(error.path)
+    ]
+    uncovered_budget_skips = [
+        item for item in inventory.skipped_budget if not strict_p or not is_skill_md_path(item.path)
+    ]
+    if uncovered_read_errors:
+        partial_reasons.append(f"{len(uncovered_read_errors)} file(s) unreadable (IO/AV error)")
+    if uncovered_budget_skips:
+        partial_reasons.append(f"{len(uncovered_budget_skips)} file(s) skipped due to budget/deadline")
     if inventory.timed_out:
         partial_reasons.append("Inventory timed out at cutoff deadline")
 
-    uncovered_skipped = _uncovered_skipped_reasons(inventory)
+    uncovered_skipped = _uncovered_skipped_reasons(inventory, strict_p=strict_p)
     partial_reasons.extend(uncovered_skipped)
 
     if pkg_result.status == "partial":
@@ -1359,6 +1377,11 @@ def run_scan(
             partial_reasons.append(
                 f"{uninspected_hooks} npm install lifecycle script target(s) could not be inspected"
             )
+        unparsed_hooks = sum(
+            1 for d in pkg_result.diagnostics if d.get("kind") == "lifecycle_script_unparsed"
+        )
+        if unparsed_hooks:
+            partial_reasons.append(f"{unparsed_hooks} npm install lifecycle hook(s) contain unparsed shell syntax")
         uninspected_gyp = sum(
             1 for d in pkg_result.diagnostics if d.get("kind") == "binding_gyp_script_uninspected"
         )
@@ -1431,7 +1454,7 @@ def run_scan(
         if sg_reason not in partial_reasons:
             partial_reasons.append(sg_reason)
 
-    if not inventory.files and inventory.read_errors:
+    if not inventory.files and uncovered_read_errors:
         scan_status = "failed"
     elif not inventory.files:
         scan_status = "partial"
@@ -1500,7 +1523,7 @@ def run_scan(
 
     inv_status = (
         "partial"
-        if (inventory.read_errors or inventory.timed_out or inventory.skipped_budget or uncovered_skipped)
+        if (uncovered_read_errors or inventory.timed_out or uncovered_budget_skips or uncovered_skipped)
         else "complete"
     )
     py_engine_status = (
@@ -1564,7 +1587,7 @@ def run_scan(
             revision=revision,
             package_name=package_name,
             package_version=package_version,
-            snapshot_sha256=inventory.snapshot_sha256,
+            snapshot_sha256=snapshot_sha256,
             languages=inventory.languages,
             frameworks=frameworks,
         ),

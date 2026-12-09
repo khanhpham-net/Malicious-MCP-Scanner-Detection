@@ -35,6 +35,8 @@ from .models import (
 )
 from .source_inventory import SourceInventory
 
+_MAX_SEMGREP_FILE_BYTES = 1_048_576
+
 SEVERITIES = {
     "INFO": "info",
     "LOW": "low",
@@ -643,8 +645,6 @@ def scan_inventory_with_semgrep(
     else:
         run_timeout = 50.0
 
-    by_path = inventory.by_rel_path()
-
     env = {**os.environ, "PYTHONUTF8": "1"}
     findings_by_id: dict[str, Finding] = {}
     behavior_classes: dict[str, str] = {}
@@ -657,8 +657,8 @@ def scan_inventory_with_semgrep(
     had_failure = False
     had_partial = False
 
-    # Materialize ONLY inventory-approved files into a private OS-temp staging tree (strictly
-    # decoupled from windows_temp / .venv so Semgrep's built-in ignore rules never exclude targets).
+    # Materialize inventory-approved files within Semgrep's size limit into a private staging tree
+    # outside windows_temp / .venv so Semgrep's built-in ignore rules never exclude targets.
     with ExitStack() as stack:
         try:
             work_dir = stack.enter_context(TemporaryDirectory(prefix="mcpsg_stage_"))
@@ -673,7 +673,7 @@ def scan_inventory_with_semgrep(
         staging_root = (Path(work_dir).resolve() / "src")
         staging_root.mkdir(parents=True, exist_ok=True)
         # Override Semgrep's built-in default ignore list (e.g., tests/, fixtures/) inside staging
-        # because SourceInventory already enforced all ignore/size/minify/symlink policies.
+        # because the inventory and the adapter select the permitted targets.
         (staging_root / ".semgrepignore").write_text(
             "# Inventory-approved snapshot staging root\n", encoding="utf-8"
         )
@@ -682,8 +682,12 @@ def scan_inventory_with_semgrep(
         if sock_temp is not None:
             env.update(TMP=str(sock_temp), TEMP=str(sock_temp))
 
-        staged_count = 0
+        by_path = {}
         for record in code_records:
+            if record.size_bytes > _MAX_SEMGREP_FILE_BYTES:
+                skipped_list.append(SkippedFile(path=record.rel_path, reason="semgrep_file_too_large"))
+                had_partial = True
+                continue
             if deadline is not None and time.monotonic() >= deadline:
                 boundaries.append(
                     AnalysisBoundary(
@@ -707,7 +711,7 @@ def scan_inventory_with_semgrep(
             try:
                 dest.parent.mkdir(parents=True, exist_ok=True)
                 dest.write_bytes(record.text.encode("utf-8"))
-                staged_count += 1
+                by_path[record.rel_path] = record
             except OSError as error:
                 diagnostics.append(
                     {
@@ -718,7 +722,7 @@ def scan_inventory_with_semgrep(
                 )
                 had_partial = True
 
-        if staged_count == 0:
+        if not by_path:
             return SemgrepV1Result(
                 status="partial" if had_partial else "skipped",
                 ruleset_sha256=ruleset_sha,

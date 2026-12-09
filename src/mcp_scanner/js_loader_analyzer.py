@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import time
+from collections.abc import Set
+from dataclasses import dataclass
 from pathlib import Path
 
 from .models import (
@@ -37,7 +40,21 @@ _HEX_ROTATOR = re.compile(
 _DANGEROUS_RUNTIME_TOKEN = re.compile(rb"\b(?:child_process|setup_bun|trufflehog|bun_installer)\b")
 
 
-def _signature(head: bytes, *, has_install_hook: bool) -> tuple[str, int] | None:
+@dataclass(frozen=True)
+class _LoaderSignature:
+    indicator: str
+    line: int
+    requires_install_hook: bool = False
+
+
+@dataclass(frozen=True)
+class OversizedJsPrefix:
+    path: str
+    sha256: str
+    signature: _LoaderSignature | None
+
+
+def _signature(head: bytes) -> _LoaderSignature | None:
     code = _JS_STRINGS_AND_COMMENTS.sub(lambda match: b" " * len(match[0]), head)
     for loader in _EVAL_LOADER.finditer(code):
         # The decoder and numeric input must belong to the same eval expression.
@@ -60,13 +77,20 @@ def _signature(head: bytes, *, has_install_hook: bool) -> tuple[str, int] | None
         if _CHARCODE_DECODER.search(code, loader.end(), min(body_end, end)) and _NUMERIC_ARRAY.search(
             code, loader.end(), end
         ):
-            return "character-code decoder with numeric input inside eval", loader.start()
+            return _LoaderSignature(
+                "character-code decoder with numeric input inside eval",
+                head.count(b"\n", 0, loader.start()) + 1,
+            )
 
-    if b"__webpack_modules__" in code or not (has_install_hook or _DANGEROUS_RUNTIME_TOKEN.search(head)):
+    if b"__webpack_modules__" in code:
         return None
     rotator = _HEX_ROTATOR.search(code)
     if rotator and _HEX_ALIAS.search(code):
-        return "hexadecimal lookup-table rotation with install or runtime corroboration", rotator.start()
+        return _LoaderSignature(
+            "hexadecimal lookup-table rotation with install or runtime corroboration",
+            head.count(b"\n", 0, rotator.start()) + 1,
+            requires_install_hook=_DANGEROUS_RUNTIME_TOKEN.search(head) is None,
+        )
     return None
 
 
@@ -89,16 +113,14 @@ def _read_head(root: Path, rel_path: Path) -> bytes:
     return b""
 
 
-def analyze_oversized_js_loaders(
+def inspect_oversized_js_prefixes(
     inventory: SourceInventory,
     *,
-    server_id: str,
-    has_install_hook: bool,
     deadline: float | None,
     analysis_boundaries: list[AnalysisBoundary],
-) -> list[Finding]:
-    """Check only oversized skipped JS files and leave their inventory state intact."""
-    findings: list[Finding] = []
+) -> list[OversizedJsPrefix]:
+    """Hash and check bounded prefixes without changing the files' inventory coverage."""
+    inspected: list[OversizedJsPrefix] = []
 
     def deadline_reached(path: str) -> bool:
         if deadline is None or time.monotonic() < deadline:
@@ -119,18 +141,34 @@ def analyze_oversized_js_loaders(
         if deadline_reached(item.path):
             break
         head = _read_head(inventory.root, path)
-        if deadline_reached(item.path):
+        expired = deadline_reached(item.path)
+        if head:
+            signature = None
+            if not expired and b"\x00" not in head:
+                signature = _signature(head)
+                expired = deadline_reached(item.path)
+            inspected.append(OversizedJsPrefix(
+                item.path, hashlib.sha256(head).hexdigest(), None if expired else signature,
+            ))
+        if expired:
             break
-        if not head or b"\x00" in head:
+    return inspected
+
+
+def analyze_oversized_js_loaders(
+    inspected: list[OversizedJsPrefix],
+    *,
+    server_id: str,
+    install_hook_paths: Set[str],
+) -> list[Finding]:
+    """Report confirmed signatures using install evidence for the same file."""
+    findings: list[Finding] = []
+    for prefix in inspected:
+        signature = prefix.signature
+        if signature is None or (signature.requires_install_hook and prefix.path not in install_hook_paths):
             continue
-        match = _signature(head, has_install_hook=has_install_hook)
-        if deadline_reached(item.path):
-            break
-        if match is None:
-            continue
-        indicator, offset = match
-        line = head.count(b"\n", 0, offset) + 1
-        span = SourceSpan(path=item.path, start_line=line, end_line=line)
+        indicator, line = signature.indicator, signature.line
+        span = SourceSpan(path=prefix.path, start_line=line, end_line=line)
         rule_id = "mcp-js-oversized-obfuscated-loader"
         findings.append(
             Finding(
@@ -167,7 +205,7 @@ def analyze_oversized_js_loaders(
                 sink_span=span,
                 trace=[TraceStep(role="sink", span=span, edge_kind="definite")],
                 redacted_evidence=RedactedEvidence(
-                    snippet=f"{item.path}:{line}: {indicator}",
+                    snippet=f"{prefix.path}:{line}: {indicator}",
                     secrets_redacted=True,
                 ),
                 limitations=["Static signature check limited to the first 64 KiB of the file."],
